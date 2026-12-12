@@ -214,20 +214,24 @@ impl ThumbCache {
 
     /// Load from cache or generate (and store) a thumbnail for `path`.
     pub fn get(&self, path: &Path, flavor: Flavor) -> ThumbOutcome {
-        let Some(d) = &self.dirs else {
-            return match decode::read_file(path)
-                .and_then(|data| decode::decode_thumbnail(&data, flavor.size()))
-            {
-                Ok(t) => ThumbOutcome::Ok(t),
-                Err(_) => ThumbOutcome::Failed,
-            };
-        };
         let abs;
         let path = if path.is_absolute() {
             path
         } else {
             abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
             &abs
+        };
+        // The spec forbids thumbnailing files inside the thumbnail cache.
+        let d = match &self.dirs {
+            Some(d) if !path.starts_with(&d.base) => d,
+            _ => {
+                return match decode::read_file(path)
+                    .and_then(|data| decode::decode_thumbnail(&data, flavor.size()))
+                {
+                    Ok(t) => ThumbOutcome::Ok(t),
+                    Err(_) => ThumbOutcome::Failed,
+                };
+            }
         };
         let uri = file_uri(path);
         let hash = md5_hex(&uri);
@@ -455,6 +459,34 @@ mod tests {
             ThumbOutcome::Failed
         ));
         assert!(dirs.fail_dir.read_dir().unwrap().count() == 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn files_in_cache_are_not_cached() {
+        let base = std::env::temp_dir().join(format!("pxlv-thumb-self-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cache = ThumbCache::with_base(base.clone());
+        let dirs = cache.dirs.clone().unwrap();
+        fs::create_dir_all(base.join("normal")).unwrap();
+        let img_path = base.join("normal/pic.png");
+        image::RgbaImage::from_pixel(300, 150, image::Rgba([10, 20, 30, 255]))
+            .save(&img_path)
+            .unwrap();
+        let bad_path = base.join("normal/bad.png");
+        fs::write(&bad_path, b"not a png").unwrap();
+
+        let ThumbOutcome::Ok(t) = cache.get(&img_path, Flavor::Normal) else {
+            panic!()
+        };
+        assert_eq!((t.width, t.height), (128, 64));
+        assert!(matches!(
+            cache.get(&bad_path, Flavor::Normal),
+            ThumbOutcome::Failed
+        ));
+        // Neither a thumbnail nor a failure marker was written.
+        assert_eq!(fs::read_dir(base.join("normal")).unwrap().count(), 2);
+        assert!(!dirs.fail_dir.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }
