@@ -1,0 +1,115 @@
+# pxlv
+
+A fast image viewer for Wayland and X11 (Rust, winit + wgpu) for directory trees with support for JPEG, PNG,
+WebP, AVIF, animated GIF, BMP, TIFF and EXIF orientation info.
+
+Layout is Geeqie-style: a folder tree and a thumbnail grid on the left, and the
+image on the right. The image area shows either a single image or a scrollable
+stream of images. Folders in the tree show a tiny thumbnail of an image they
+contain (some image directly in the folder, found without a full scan).
+
+Files and folders can be sorted by name (natural order) or by modification
+date, ascending or descending. The order applies to the grid, the folder tree,
+and the folder order in recursive mode.
+
+File operations: move to trash (freedesktop trash, restorable from file
+manager), delete permanently (with confirmation), and move to another folder
+(dialog with recent destinations, or drag thumbnails onto a folder in the
+tree). Operations work on the selected files, or on the current file if nothing is
+selected. 
+
+## Keys
+
+The zoom dropdown in the toolbar shows the current fit mode (Fit, Fit enlarge,
+Fit width) or zoom level, and can also switch it.
+
+Ctrl+, opens the settings: thumbnail size, and Preview. With Preview off (the
+default), the previous image stays on screen until the next one is fully
+decoded; with it on, the thumbnail is shown scaled up (blurry) until then.
+
+
+| Key | Action |
+| --- | --- |
+| Right / Space, Left / Backspace | next / previous image |
+| F1 / F2 | previous / next image |
+| Click / right-click on the image | next / previous image (single mode; drag to pan) |
+| Up / Down, PgUp / PgDn | move by grid row / page (single mode) |
+| Home / End | first / last image |
+| Mouse wheel over image | next / previous (single mode), scroll (stream) |
+| Ctrl+wheel, touchpad pinch, `+` / `-` | zoom; drag to pan |
+| `Z` | fit to window (never above 100 %); press again to also enlarge small images, again to go back |
+| `1` | 100 % |
+| `S` | toggle stream mode (Space / Shift+Space step image by image) |
+| `W` | fit to width; wheel / Space scroll through tall images before moving to the next |
+| `R` | toggle recursive mode (grid and viewer include all subfolders) |
+| `F`, F11, Enter, double-click a thumbnail | fullscreen; Esc to leave |
+| Alt+Up | parent folder |
+| ▾ next to the path | recent folders (those that contained images) |
+| F5 | rescan |
+| Ctrl+Q | quit |
+| `D` | toggle sort by name / date (also in the toolbar, with Asc/Desc) |
+| Ctrl+click, Shift+click | select multiple files / a range |
+| Shift+arrows / PgUp / PgDn / Home / End | extend the selection from the anchor |
+| Ctrl+arrows, Ctrl+Space | move without changing the selection, toggle the current file |
+| Ctrl+A, Esc | select all / clear selection |
+| Delete | move to trash |
+| Shift+Delete | delete permanently (asks first) |
+| Ctrl+M | move to folder… (creates the folder if it's missing) |
+| Ctrl+C | copy to folder… (same dialog; never overwrites, keeps timestamps) |
+| Ctrl+R | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |
+| Drag thumbnails onto a tree folder | move there |
+| Ctrl+Z | undo the last move, copy (copies go to the trash), trash or rename |
+| `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
+| Ctrl+, | settings (thumbnail size, preview) |
+| Right-click in grid | file operations menu |
+
+## File operations
+
+- Moves never overwrite: same-filesystem moves use
+  `renameat2(RENAME_NOREPLACE)`. Cross-filesystem moves copy with `create_new`,
+  preserve permissions and timestamps (so date order is unchanged), fsync,
+  check the size, and only then delete the source. Conflicts are reported and
+  the source is left in place.
+- Operations run in the background with progress and a Cancel button. The
+  listing is updated in place rather than rescanned, so this stays fast in huge
+  directories (20k files move in about 0.5 s and trash in about 2 s).
+
+## Performance design
+
+- **Scanning**: raw `getdents64` with a 1 MiB buffer. No `stat` calls, because
+  `d_type` gives the file type; only symlinks and `DT_UNKNOWN` entries are
+  stat'ed. Names go into a single byte arena, 24 bytes plus the name per
+  file. Natural sort runs in parallel with rayon. Recursive scans walk
+  directories in parallel. 1M files are listed and sorted in about 0.4 s
+  (`ls` takes 1.1 s). Sorting by date adds one `fstatat` per file, run in
+  parallel against the open directory fd: about 0.7 s for 1M files.
+- **Grid**: fully virtualized. The scroll position is a fractional row index
+  (f64), not an f32 pixel offset, so precision holds for any number of rows.
+  UI time is about 0.15 ms per frame regardless of directory size.
+- **Thumbnail pipeline**: a worker pool at nice +10 with a replaceable priority
+  queue. Visible items come first, then a page of prefetch. Queued work for
+  items scrolled past is dropped, so dragging the scrollbar across many
+  files only decodes where you stop. JPEGs are decoded with libjpeg-turbo DCT
+  scaling (1/2, 1/4 or 1/8), then Lanczos-resized with SIMD.
+- **Full images**: two loader threads decode the current image and preload
+  its neighbours (next, previous and the one after next; in stream mode the
+  visible images, two below and one above). Images are uploaded as a mip
+  pyramid built on the worker threads (egui-wgpu has no mipmaps), so
+  downscaled photos don't alias. GPU memory has a 1 GiB LRU budget. With
+  Preview on, the thumbnail is shown as a preview while the full image
+  decodes.
+
+
+Debug: `PXLV_DEBUG=1` shows UI frame times and the scan time in the status bar.
+`pxlv --bench-scan DIR [-r] [-d]` and `pxlv --bench-thumbs DIR [N]` are
+headless benchmarks.
+
+## Build
+
+Requires Rust 1.95 or newer, `libdav1d` (AVIF), and CMake + NASM to build the
+bundled libjpeg-turbo (the `turbojpeg` crate needs libjpeg-turbo 3.x). On Debian/Ubuntu:
+
+    sudo apt install pkg-config libdav1d-dev cmake make nasm g++
+    cargo build --release
+    ./target/release/pxlv [DIR | FILE]
+

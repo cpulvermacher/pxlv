@@ -1,0 +1,1886 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use egui::{DragAndDrop, Key, Modifiers};
+
+use crate::fileops::{self, DragFiles, OpJob, OpKind, OpResult};
+use crate::grid::{GridState, grid_ui};
+use crate::help;
+use crate::marks::Marks;
+use crate::scan::{Listing, ScanJob, Sort, SortKey};
+use crate::store::{FullEntry, FullStore, ThumbStore, key_for};
+use crate::thumbs::{Flavor, ThumbCache};
+use crate::tree::DirTree;
+use crate::viewer::{FitMode, Mode, ViewerState, ZoomReq};
+
+#[derive(Clone, Copy)]
+enum Sel {
+    /// Clear the selection (plain navigation).
+    Clear,
+    /// Select the range from the anchor (Shift).
+    Extend,
+    /// Keep the selection unchanged (Ctrl).
+    Keep,
+}
+
+enum Dialog {
+    None,
+    /// Move or copy to a folder (same dialog).
+    Move {
+        items: Vec<(usize, PathBuf)>,
+        listing_id: u64,
+        copy: bool,
+        text: String,
+        error: Option<String>,
+        focus: bool,
+    },
+    ConfirmDelete {
+        items: Vec<(usize, PathBuf)>,
+        listing_id: u64,
+    },
+    Help,
+    Settings,
+    Rename {
+        items: Vec<(usize, PathBuf)>,
+        listing_id: u64,
+        /// The new name (one file) or name template (several files).
+        text: String,
+        /// `text` validated: the new path per item, or what's wrong.
+        plan: Result<Arc<Vec<PathBuf>>, String>,
+        focus: bool,
+    },
+}
+
+/// New paths for renaming `items` according to `text`: the new file name for
+/// a single file, else a template where `{name}` is each file's name without
+/// its extension and `{ext}` the extension with its dot. Errors on invalid or duplicate names; for a
+/// single file also if the name is taken (batch collisions with other files
+/// are reported when renaming, which never overwrites).
+fn rename_plan(items: &[(usize, PathBuf)], text: &str) -> Result<Arc<Vec<PathBuf>>, String> {
+    if let [(_, src)] = items {
+        fileops::check_name(text)?;
+        let dst = src.with_file_name(text);
+        if dst != *src && std::fs::symlink_metadata(&dst).is_ok() {
+            return Err(format!("\"{text}\" already exists"));
+        }
+        return Ok(Arc::new(vec![dst]));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for (_, src) in items {
+        let dst = src.with_file_name(fileops::apply_template(text, src)?);
+        if !seen.insert(dst.clone()) {
+            return Err(format!(
+                "Several files would be named \"{}\"",
+                dst.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        out.push(dst);
+    }
+    Ok(Arc::new(out))
+}
+
+/// The last undoable file operation (Ctrl+Z).
+struct UndoRecord {
+    kind: UndoKind,
+    /// (original path, current path) of each processed file.
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Clone, Copy)]
+enum UndoKind {
+    Move,
+    Copy,
+    Rename,
+    Trash,
+}
+
+struct Message {
+    text: String,
+    details: Vec<String>,
+    error: bool,
+    at: Instant,
+}
+
+pub struct App {
+    listing: Arc<Listing>,
+    scan: Option<ScanJob>,
+    next_id: u64,
+    dir: PathBuf,
+    path_edit: String,
+    recursive: bool,
+    show_hidden: bool,
+    selected: usize,
+    /// Path to select once the pending scan finishes.
+    want_select: Option<PathBuf>,
+    /// Paths to mark once the pending scan finishes (instead of carrying the
+    /// current marks over by path).
+    want_marks: Option<Vec<PathBuf>>,
+    tree: DirTree,
+    thumbs: ThumbStore,
+    full: FullStore,
+    grid: GridState,
+    viewer: ViewerState,
+    fullscreen: bool,
+    thumb_pt: f32,
+    last_scan: Option<(Duration, usize)>,
+    ctx: egui::Context,
+    debug: bool,
+    frame_times: std::collections::VecDeque<u32>,
+    sort: Sort,
+    marks: Marks,
+    /// Anchor for Shift+click range selection.
+    anchor: usize,
+    op: Option<OpJob>,
+    /// What Ctrl+Z undoes: the last move, trash or rename.
+    undo: Option<UndoRecord>,
+    dialog: Dialog,
+    recent_targets: Vec<PathBuf>,
+    /// Recently opened directories, most recent first (path bar dropdown).
+    recent_dirs: Vec<PathBuf>,
+    /// Touchpad pinch gestures (X11 / Wayland), if available.
+    pinch: Option<std::sync::Arc<crate::gestures::Pinch>>,
+    message: Option<Message>,
+    /// Cached date and size of the current image: (key, date text, size).
+    date_cache: Option<(u64, String, Option<u64>)>,
+    /// File sizes of the listing (status bar), once counted...
+    sizes: Option<crate::sizes::Sizes>,
+    /// ...and the background count in progress.
+    size_job: Option<crate::sizes::SizeJob>,
+}
+
+/// Settings kept across runs (eframe storage, `$XDG_DATA_HOME/pxlv/app.ron`).
+/// Window geometry and panel sizes are persisted by eframe itself.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    sort_by_date: bool,
+    sort_descending: bool,
+    recursive: bool,
+    show_hidden: bool,
+    stream: bool,
+    fit_width: bool,
+    fit_upscale: bool,
+    preview: bool,
+    thumb_pt: f32,
+    recent_targets: Vec<PathBuf>,
+    recent_dirs: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            sort_by_date: false,
+            sort_descending: false,
+            recursive: false,
+            show_hidden: false,
+            stream: false,
+            fit_width: false,
+            fit_upscale: false,
+            preview: false,
+            thumb_pt: 128.0,
+            recent_targets: Vec::new(),
+            recent_dirs: Vec::new(),
+        }
+    }
+}
+
+const SETTINGS_KEY: &str = "settings";
+/// How many recent directories the path bar dropdown remembers.
+const RECENT_DIRS: usize = 15;
+
+impl App {
+    fn settings(&self) -> Settings {
+        Settings {
+            sort_by_date: self.sort.key == SortKey::Date,
+            sort_descending: self.sort.descending,
+            recursive: self.recursive,
+            show_hidden: self.show_hidden,
+            stream: self.viewer.mode == Mode::Stream,
+            fit_width: self.viewer.fit_width,
+            fit_upscale: self.viewer.fit_upscale,
+            preview: self.viewer.preview,
+            thumb_pt: self.thumb_pt,
+            recent_targets: self.recent_targets.clone(),
+            recent_dirs: self.recent_dirs.clone(),
+        }
+    }
+
+    pub fn new(cc: &eframe::CreationContext<'_>, start: PathBuf) -> Self {
+        let settings: Settings = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
+            .unwrap_or_default();
+        let max_tex = cc
+            .wgpu_render_state
+            .as_ref()
+            .map_or(8192, |rs| rs.device.limits().max_texture_dimension_2d);
+        let mut app = Self::build(
+            cc.egui_ctx.clone(),
+            settings,
+            max_tex,
+            ThumbCache::new(),
+            start,
+        );
+        app.pinch = crate::gestures::start(cc);
+        app
+    }
+
+    /// The app without a window (`new` adds what needs one); tests drive it
+    /// through `frame_ui`.
+    fn build(
+        ctx: egui::Context,
+        settings: Settings,
+        max_tex: u32,
+        thumb_cache: ThumbCache,
+        start: PathBuf,
+    ) -> Self {
+        let thumbs = ThumbStore::new(&ctx, thumb_cache);
+        let (dir, select) = if start.is_file() {
+            (
+                start
+                    .parent()
+                    .map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
+                Some(start.clone()),
+            )
+        } else {
+            (start.clone(), None)
+        };
+        let mut app = App {
+            listing: Arc::new(Listing::empty(dir.clone())),
+            scan: None,
+            next_id: 1,
+            dir: dir.clone(),
+            path_edit: String::new(),
+            recursive: settings.recursive,
+            show_hidden: settings.show_hidden,
+            selected: 0,
+            want_select: None,
+            want_marks: None,
+            tree: DirTree::new(ctx.clone(), thumbs.cache()),
+            thumbs,
+            full: FullStore::new(&ctx, max_tex),
+            grid: GridState::default(),
+            viewer: ViewerState::default(),
+            fullscreen: false,
+            thumb_pt: settings.thumb_pt.clamp(48.0, 384.0),
+            last_scan: None,
+            ctx: ctx.clone(),
+            debug: std::env::var_os("PXLV_DEBUG").is_some(),
+            frame_times: Default::default(),
+            sort: Sort {
+                key: if settings.sort_by_date {
+                    SortKey::Date
+                } else {
+                    SortKey::Name
+                },
+                descending: settings.sort_descending,
+            },
+            marks: Marks::default(),
+            anchor: 0,
+            op: None,
+            undo: None,
+            dialog: Dialog::None,
+            // Drop move targets that no longer exist (a few stats, once).
+            recent_targets: settings
+                .recent_targets
+                .into_iter()
+                .filter(|d| d.is_dir())
+                .collect(),
+            recent_dirs: settings
+                .recent_dirs
+                .into_iter()
+                .filter(|d| d.is_dir())
+                .collect(),
+            pinch: None,
+            message: None,
+            date_cache: None,
+            sizes: None,
+            size_job: None,
+        };
+        if settings.stream {
+            app.viewer.mode = Mode::Stream;
+        }
+        app.viewer.fit_width = settings.fit_width;
+        app.viewer.fit_upscale = settings.fit_upscale;
+        app.viewer.preview = settings.preview;
+        app.tree.set_sort(app.sort);
+        app.tree.show_hidden = app.show_hidden;
+        app.navigate(dir, select);
+        app
+    }
+
+    fn navigate(&mut self, dir: PathBuf, select: Option<PathBuf>) {
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        self.path_edit = dir.display().to_string();
+        self.tree.reveal(&dir);
+        self.dir = dir;
+        self.listing = Arc::new(Listing::empty(self.dir.clone()));
+        self.count_sizes();
+        self.marks.clear();
+        self.selected = 0;
+        self.grid.top_row = 0.0;
+        self.want_select = select;
+        self.start_scan();
+    }
+
+    /// Rescan the current directory, keeping the current listing on screen
+    /// until the new one is ready and preserving the selection.
+    fn rescan(&mut self) {
+        if !self.listing.is_empty() {
+            self.want_select = Some(self.listing.path(self.selected));
+        }
+        self.start_scan();
+    }
+
+    fn start_scan(&mut self) {
+        self.next_id += 1;
+        let ctx = self.ctx.clone();
+        self.scan = Some(ScanJob::start(
+            self.dir.clone(),
+            self.recursive,
+            self.show_hidden,
+            self.sort,
+            self.next_id,
+            move || ctx.request_repaint(),
+        ));
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(job) = &self.scan else { return };
+        let Ok(listing) = job.rx.try_recv() else {
+            return;
+        };
+        self.last_scan = Some((job.started.elapsed(), listing.len()));
+        self.scan = None;
+        let sel = self
+            .want_select
+            .take()
+            .and_then(|p| listing.find(&p))
+            .unwrap_or(0);
+        // Marks refer to indices of the old listing; carry them over by path.
+        if let Some(paths) = self.want_marks.take() {
+            let mut marks = Marks::default();
+            for p in paths {
+                if let Some(j) = listing.find(&p) {
+                    marks.set(j, true);
+                }
+            }
+            self.marks = marks;
+        } else if !self.marks.is_empty() {
+            let old = &self.listing;
+            let mut marks = Marks::default();
+            for i in self.marks.iter() {
+                if let Some(j) = listing.find(&old.path(i)) {
+                    marks.set(j, true);
+                }
+            }
+            self.marks = marks;
+        }
+        // Remember folders that contain images (with subfolders in
+        // recursive mode) for the recent folders dropdown.
+        if !listing.is_empty() && listing.root == self.dir {
+            let dir = self.dir.clone();
+            self.recent_dirs.retain(|d| *d != dir);
+            self.recent_dirs.insert(0, dir);
+            self.recent_dirs.truncate(RECENT_DIRS);
+        }
+        self.listing = Arc::new(listing);
+        self.count_sizes();
+        self.select(sel);
+        // Shift+navigation extends from the selected file (e.g. one opened
+        // from the command line), not from the first one.
+        if self.marks.is_empty() {
+            self.anchor = self.selected;
+        }
+    }
+
+    /// Start counting the file sizes of the current listing (background).
+    fn count_sizes(&mut self) {
+        self.sizes = None;
+        self.size_job = None; // cancels a running count
+        if !self.listing.is_empty() {
+            let ctx = self.ctx.clone();
+            self.size_job = Some(crate::sizes::SizeJob::start(
+                self.listing.clone(),
+                move || ctx.request_repaint(),
+            ));
+        }
+    }
+
+    fn poll_sizes(&mut self) {
+        let Some(job) = &self.size_job else { return };
+        if let Ok(s) = job.rx.try_recv() {
+            if s.listing_id == self.listing.id {
+                self.sizes = Some(s);
+            }
+            self.size_job = None;
+        }
+    }
+
+    /// Files an operation applies to: the marked ones, else the current one.
+    fn targets(&self) -> Vec<(usize, PathBuf)> {
+        if self.listing.is_empty() {
+            return vec![];
+        }
+        if self.marks.is_empty() {
+            vec![(self.selected, self.listing.path(self.selected))]
+        } else {
+            self.marks
+                .iter()
+                .map(|i| (i, self.listing.path(i)))
+                .collect()
+        }
+    }
+
+    fn start_op(&mut self, kind: OpKind, items: Vec<(usize, PathBuf)>, listing_id: u64) {
+        if items.is_empty() {
+            return;
+        }
+        if self.op.is_some() {
+            self.message = Some(Message {
+                text: "Another file operation is still running".into(),
+                details: vec![],
+                error: true,
+                at: Instant::now(),
+            });
+            return;
+        }
+        if let OpKind::Move(dir) | OpKind::Copy(dir) = &kind {
+            self.recent_targets.retain(|d| d != dir);
+            self.recent_targets.insert(0, dir.clone());
+            self.recent_targets.truncate(8);
+        }
+        let ctx = self.ctx.clone();
+        self.op = Some(OpJob::start(
+            kind,
+            listing_id,
+            items,
+            self.thumbs.cache(),
+            move || ctx.request_repaint(),
+        ));
+    }
+
+    fn poll_op(&mut self) {
+        let Some(job) = &self.op else { return };
+        let Ok(res) = job.rx.try_recv() else { return };
+        let job = self.op.take().unwrap();
+        self.apply_op(job, res);
+    }
+
+    /// Remove processed files from the listing (no rescan needed), and report.
+    fn apply_op(&mut self, job: OpJob, res: OpResult) {
+        let n = res.done.len();
+        let files = |n: usize| {
+            if n == 1 {
+                "1 file".to_string()
+            } else {
+                format!("{} files", fmt_n(n))
+            }
+        };
+        let dest = |d: &Path| {
+            d.file_name().map_or_else(
+                || d.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        };
+        let mut text = if n == 0 && !res.errors.is_empty() {
+            let verb = match &job.kind {
+                OpKind::Trash => "move to trash".to_string(),
+                OpKind::Delete => "delete".to_string(),
+                OpKind::Move(d) => format!("move to {}", dest(d)),
+                OpKind::Copy(d) => format!("copy to {}", dest(d)),
+                OpKind::Rename(_) => "rename".to_string(),
+                OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => "undo".to_string(),
+            };
+            format!("Could not {verb}: {}", res.errors[0])
+        } else {
+            let mut t = match &job.kind {
+                OpKind::Trash => format!("Moved {} to trash", files(n)),
+                OpKind::Delete => format!("Deleted {}", files(n)),
+                OpKind::Move(d) => format!("Moved {} to {}", files(n), dest(d)),
+                OpKind::Copy(d) => format!("Copied {} to {}", files(n), dest(d)),
+                OpKind::UndoCopy => match n {
+                    1 => "Undone: moved the copy to trash".to_string(),
+                    n => format!("Undone: moved {} copies to trash", fmt_n(n)),
+                },
+                OpKind::Rename(_) => format!("Renamed {}", files(n)),
+                OpKind::Restore(_) => format!("Undone: {} back", files(n)),
+                OpKind::Untrash => format!("Undone: restored {} from trash", files(n)),
+            };
+            if !res.errors.is_empty() {
+                t.push_str(&format!("; {} failed: {}", res.errors.len(), res.errors[0]));
+            }
+            t
+        };
+        if res.errors.len() > 1 {
+            text.push_str(&format!(" (+{} more)", res.errors.len() - 1));
+        }
+        if res.cancelled {
+            text.push_str(" (cancelled)");
+        }
+        self.message = Some(Message {
+            text,
+            details: res.errors.clone(),
+            error: !res.errors.is_empty(),
+            at: Instant::now(),
+        });
+
+        // Remember what Ctrl+Z can undo. A permanent delete or an undo
+        // leaves nothing to undo.
+        let undo_kind = match &job.kind {
+            OpKind::Move(_) => Some(UndoKind::Move),
+            OpKind::Copy(_) => Some(UndoKind::Copy),
+            OpKind::Rename(_) => Some(UndoKind::Rename),
+            OpKind::Trash => Some(UndoKind::Trash),
+            OpKind::Delete | OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => None,
+        };
+        if n > 0 || undo_kind.is_none() {
+            self.undo = undo_kind
+                .filter(|_| !res.undo.is_empty())
+                .map(|kind| UndoRecord {
+                    kind,
+                    files: res.undo.clone(),
+                });
+        }
+
+        if matches!(job.kind, OpKind::Restore(_) | OpKind::Untrash) {
+            // Files came back (possibly into the view): rescan and select
+            // them.
+            self.want_select = res.new_paths.first().cloned();
+            self.want_marks = Some(res.new_paths.clone()).filter(|p| p.len() > 1);
+            if self.want_marks.is_none() {
+                self.marks.clear();
+            }
+            self.start_scan();
+            return;
+        }
+
+        if let OpKind::Rename(_) = &job.kind {
+            // Names and sort positions changed: rescan, keeping the cursor
+            // and the marks on the renamed files.
+            if job.listing_id == self.listing.id && !self.listing.is_empty() {
+                let renamed: std::collections::HashMap<usize, &PathBuf> =
+                    res.done.iter().copied().zip(&res.new_paths).collect();
+                let path_of = |i: usize| {
+                    renamed
+                        .get(&i)
+                        .map_or_else(|| self.listing.path(i), |p| (*p).clone())
+                };
+                self.want_select = Some(path_of(self.selected));
+                self.want_marks = Some(self.marks.iter().map(path_of).collect());
+                self.start_scan();
+            } else {
+                self.marks.clear();
+                self.rescan();
+            }
+            return;
+        }
+        let into_view = match &job.kind {
+            OpKind::Move(d) | OpKind::Copy(d) => {
+                *d == self.dir || (self.recursive && d.starts_with(&self.dir))
+            }
+            _ => false,
+        };
+        if let OpKind::Copy(_) = &job.kind {
+            // The originals stay; only copies into the view change it.
+            if into_view {
+                self.rescan();
+            }
+            return;
+        }
+        if job.listing_id != self.listing.id || into_view || self.scan.is_some() {
+            self.marks.clear();
+            self.rescan();
+            return;
+        }
+        if n == 0 {
+            return;
+        }
+        let mut removed = Marks::default();
+        for &i in &res.done {
+            removed.set(i, true);
+        }
+        let before_cursor = res.done.iter().filter(|&&i| i < self.selected).count();
+        let cursor = self.selected - before_cursor;
+        self.next_id += 1;
+        self.listing = Arc::new(self.listing.retain(self.next_id, |i| !removed.contains(i)));
+        // Adjust the counted sizes instead of counting again.
+        match self.sizes.take() {
+            Some(s) if s.listing_id == job.listing_id => {
+                self.sizes = Some(s.retain(self.next_id, |i| !removed.contains(i)));
+            }
+            _ => self.count_sizes(),
+        }
+        // Keep remaining marks (e.g. files that failed), re-indexed.
+        if !self.marks.is_empty() {
+            let mut marks = Marks::default();
+            let mut shift = 0;
+            let old_len = self.listing.len() + n;
+            for i in 0..old_len {
+                if removed.contains(i) {
+                    shift += 1;
+                } else if self.marks.contains(i) {
+                    marks.set(i - shift, true);
+                }
+            }
+            self.marks = marks;
+        }
+        self.select(cursor);
+    }
+
+    /// Move (or copy) dialog for the marked files, else the current one.
+    fn open_move_dialog(&mut self, copy: bool) {
+        let items = self.targets();
+        if items.is_empty() {
+            return;
+        }
+        let text = self
+            .recent_targets
+            .first()
+            .unwrap_or(&self.dir)
+            .display()
+            .to_string();
+        self.dialog = Dialog::Move {
+            items,
+            listing_id: self.listing.id,
+            copy,
+            text,
+            error: None,
+            focus: true,
+        };
+    }
+
+    fn open_rename_dialog(&mut self) {
+        let items = self.targets();
+        let text = match items.as_slice() {
+            [] => return,
+            [(_, p)] => p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            _ => "{name}{ext}".to_string(),
+        };
+        let plan = rename_plan(&items, &text);
+        self.dialog = Dialog::Rename {
+            items,
+            listing_id: self.listing.id,
+            text,
+            plan,
+            focus: true,
+        };
+    }
+
+    fn open_delete_dialog(&mut self) {
+        let items = self.targets();
+        if !items.is_empty() {
+            self.dialog = Dialog::ConfirmDelete {
+                items,
+                listing_id: self.listing.id,
+            };
+        }
+    }
+
+    /// Ctrl+Z: undo the last move, trash or rename.
+    fn undo_last(&mut self) {
+        if self.op.is_some() {
+            self.message = Some(Message {
+                text: "Another file operation is still running".into(),
+                details: vec![],
+                error: true,
+                at: Instant::now(),
+            });
+            return;
+        }
+        let Some(rec) = self.undo.take() else {
+            self.message = Some(Message {
+                text: "Nothing to undo".into(),
+                details: vec![],
+                error: false,
+                at: Instant::now(),
+            });
+            return;
+        };
+        // Indices are positions in `rec.files`, not listing indices: the
+        // listing is rescanned afterwards.
+        let (kind, items) = match rec.kind {
+            UndoKind::Move | UndoKind::Rename => (
+                OpKind::Restore(Arc::new(rec.files.iter().map(|(o, _)| o.clone()).collect())),
+                rec.files.into_iter().map(|(_, c)| c).enumerate().collect(),
+            ),
+            UndoKind::Trash => (
+                OpKind::Untrash,
+                rec.files.into_iter().map(|(o, _)| o).enumerate().collect(),
+            ),
+            // The originals are untouched; the copies go to the trash.
+            UndoKind::Copy => (
+                OpKind::UndoCopy,
+                rec.files.into_iter().map(|(_, c)| c).enumerate().collect(),
+            ),
+        };
+        self.start_op(kind, items, 0);
+    }
+
+    fn trash_targets(&mut self) {
+        let items = self.targets();
+        let id = self.listing.id;
+        self.start_op(OpKind::Trash, items, id);
+    }
+
+    fn set_sort(&mut self, sort: Sort) {
+        if sort != self.sort {
+            self.sort = sort;
+            self.tree.set_sort(sort);
+            self.rescan();
+        }
+    }
+
+    /// Resolve the text typed into the move dialog to an absolute path.
+    fn resolve_target(&self, text: &str) -> PathBuf {
+        let t = text.trim();
+        let p = if t == "~" {
+            dirs::home_dir().unwrap_or_default()
+        } else if let Some(rest) = t.strip_prefix("~/") {
+            dirs::home_dir().unwrap_or_default().join(rest)
+        } else {
+            PathBuf::from(t)
+        };
+        let p = if p.is_absolute() { p } else { self.dir.join(p) };
+        // Normalize "..", "." lexically.
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        match std::mem::replace(&mut self.dialog, Dialog::None) {
+            Dialog::None => {}
+            Dialog::Move {
+                items,
+                listing_id,
+                copy,
+                mut text,
+                mut error,
+                focus,
+            } => {
+                let target = self.resolve_target(&text);
+                let exists = target.is_dir();
+                let can_create =
+                    !exists && !target.exists() && target.parent().is_some_and(Path::is_dir);
+                let mut confirm = false;
+                let mut close = false;
+                let modal = egui::Modal::new(egui::Id::unique("move_dialog")).show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    let n = items.len();
+                    let verb = if copy { "Copy" } else { "Move" };
+                    ui.heading(if n == 1 {
+                        format!(
+                            "{verb} {}",
+                            items[0].1.file_name().unwrap_or_default().to_string_lossy()
+                        )
+                    } else {
+                        format!("{verb} {} files", fmt_n(n))
+                    });
+                    ui.add_space(6.0);
+                    ui.label("Destination folder:");
+                    let te =
+                        ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
+                    if focus {
+                        te.request_focus();
+                    }
+                    if te.changed() {
+                        error = None;
+                    }
+                    if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        confirm = true;
+                    }
+                    if !exists && !can_create {
+                        ui.colored_label(ui.visuals().warn_fg_color, "Folder does not exist");
+                    } else if can_create {
+                        ui.weak("Folder will be created");
+                    }
+                    if let Some(e) = &error {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    }
+                    if !self.recent_targets.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label("Recent:");
+                        for d in &self.recent_targets {
+                            let r = ui.selectable_label(false, d.display().to_string());
+                            if r.clicked() {
+                                text = d.display().to_string();
+                            }
+                            if r.double_clicked() {
+                                confirm = true;
+                            }
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let label = match (can_create, copy) {
+                            (true, false) => "Create folder and move",
+                            (true, true) => "Create folder and copy",
+                            (false, false) => "Move",
+                            (false, true) => "Copy",
+                        };
+                        if ui
+                            .add_enabled(exists || can_create, egui::Button::new(label))
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if modal.should_close() {
+                    close = true;
+                }
+                if close {
+                    return;
+                }
+                if confirm {
+                    let target = self.resolve_target(&text);
+                    if !target.is_dir() {
+                        if let Err(e) = std::fs::create_dir(&target) {
+                            error = Some(format!("Cannot create {}: {e}", target.display()));
+                        } else if let Some(parent) = target.parent() {
+                            self.tree.refresh(parent);
+                        }
+                    }
+                    if target.is_dir() {
+                        let kind = if copy {
+                            OpKind::Copy(target)
+                        } else {
+                            OpKind::Move(target)
+                        };
+                        self.start_op(kind, items, listing_id);
+                        return;
+                    }
+                }
+                self.dialog = Dialog::Move {
+                    items,
+                    listing_id,
+                    copy,
+                    text,
+                    error,
+                    focus: false,
+                };
+            }
+            Dialog::ConfirmDelete { items, listing_id } => {
+                let mut confirm = false;
+                let mut close = false;
+                let modal = egui::Modal::new(egui::Id::unique("delete_dialog")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    let n = items.len();
+                    ui.heading("Delete permanently?");
+                    ui.add_space(6.0);
+                    if n == 1 {
+                        ui.label(items[0].1.display().to_string());
+                    } else {
+                        ui.label(format!("{} files", fmt_n(n)));
+                    }
+                    ui.label("This cannot be undone. (Use Delete without Shift to move to trash.)");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let del = egui::Button::new(
+                            egui::RichText::new("Delete").color(ui.visuals().error_fg_color),
+                        );
+                        if ui.add(del).clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if confirm {
+                    self.start_op(OpKind::Delete, items, listing_id);
+                } else if !close && !modal.should_close() {
+                    self.dialog = Dialog::ConfirmDelete { items, listing_id };
+                }
+            }
+            Dialog::Help => {
+                let mut close = false;
+                let modal = egui::Modal::new(egui::Id::unique("help_dialog")).show(ctx, |ui| {
+                    ui.set_width(700.0);
+                    // Sides, not a right-to-left layout in a horizontal row:
+                    // that grows the auto-sized modal a bit every frame.
+                    egui::Sides::new().show(
+                        ui,
+                        |ui| ui.heading("Keyboard shortcuts"),
+                        |ui| ui.weak(concat!("pxlv ", env!("CARGO_PKG_VERSION"))),
+                    );
+                    ui.add_space(6.0);
+                    // Full height from the first frame (an auto-shrinking
+                    // scroll area grows a few points per frame).
+                    let max_h = (ctx.content_rect().height() - 140.0).max(100.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .max_height(max_h)
+                        .min_scrolled_height(max_h)
+                        .show(ui, help::ui);
+                    ui.add_space(8.0);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                // Esc / click outside (should_close), or the opening key again.
+                close |= modal.should_close()
+                    || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Questionmark));
+                if !close {
+                    self.dialog = Dialog::Help;
+                }
+            }
+            Dialog::Settings => {
+                let mut close = false;
+                let modal = egui::Modal::new(egui::Id::unique("settings_dialog")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.heading("Settings");
+                    ui.add_space(6.0);
+                    egui::Grid::new("settings")
+                        .num_columns(2)
+                        .spacing([16.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Thumbnail size");
+                            ui.add(
+                                egui::Slider::new(&mut self.thumb_pt, 48.0..=384.0)
+                                    .step_by(8.0)
+                                    .suffix(" pt"),
+                            );
+                            ui.end_row();
+                            ui.label("Preview");
+                            ui.checkbox(
+                                &mut self.viewer.preview,
+                                "Show the thumbnail while an image loads",
+                            )
+                            .on_hover_text(
+                                "Off: keep the previous image on screen until the \
+                                 next one is decoded",
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(8.0);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                // Esc / click outside, or the opening shortcut again.
+                close |= modal.should_close()
+                    || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma));
+                if !close {
+                    self.dialog = Dialog::Settings;
+                }
+            }
+            Dialog::Rename {
+                items,
+                listing_id,
+                mut text,
+                mut plan,
+                focus,
+            } => {
+                let single = items.len() == 1;
+                let mut confirm = false;
+                let mut close = false;
+                let modal = egui::Modal::new(egui::Id::unique("rename_dialog")).show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.heading(if single {
+                        "Rename".to_string()
+                    } else {
+                        format!("Rename {} files", fmt_n(items.len()))
+                    });
+                    ui.add_space(6.0);
+                    if !single {
+                        ui.label(
+                            "New name. {name} is each file's current name without the \
+                             extension, {ext} its extension (e.g. \".jpg\").",
+                        );
+                    }
+                    let out = egui::TextEdit::singleline(&mut text)
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
+                    if focus {
+                        out.response.request_focus();
+                        // Preselect the name without the extension: the stem
+                        // (one file) or the template up to "{ext}".
+                        let end = if single {
+                            Path::new(&text)
+                                .file_stem()
+                                .map_or(0, |s| s.to_string_lossy().chars().count())
+                        } else {
+                            let head = text.find("{ext}").map_or(text.as_str(), |i| &text[..i]);
+                            head.chars().count()
+                        };
+                        let mut state = out.state.clone();
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(end),
+                            )));
+                        state.store(ui.ctx(), out.response.id);
+                    }
+                    if out.response.changed() {
+                        plan = rename_plan(&items, &text);
+                    }
+                    if out.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        confirm = true;
+                    }
+                    let name = |p: &Path| {
+                        p.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    match &plan {
+                        Err(e) => {
+                            ui.colored_label(ui.visuals().error_fg_color, e);
+                        }
+                        Ok(targets) if !single => {
+                            ui.add_space(4.0);
+                            for ((_, src), dst) in items.iter().zip(targets.iter()).take(5) {
+                                ui.weak(format!("{}  →  {}", name(src), name(dst)));
+                            }
+                            if items.len() > 5 {
+                                ui.weak("…");
+                            }
+                        }
+                        Ok(_) => {}
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(plan.is_ok(), egui::Button::new("Rename"))
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if close || modal.should_close() {
+                    return;
+                }
+                if confirm && let Ok(targets) = &plan {
+                    self.start_op(OpKind::Rename(targets.clone()), items, listing_id);
+                    return;
+                }
+                self.dialog = Dialog::Rename {
+                    items,
+                    listing_id,
+                    text,
+                    plan,
+                    focus: false,
+                };
+            }
+        }
+    }
+
+    fn grid_click(&mut self, i: usize, mods: Modifiers) {
+        if mods.command || mods.ctrl {
+            if self.marks.is_empty() && i != self.selected {
+                self.marks.set(self.selected, true);
+            }
+            self.marks.toggle(i);
+            self.anchor = i;
+        } else if mods.shift {
+            self.marks.clear();
+            self.marks.set_range(self.anchor, i);
+        } else {
+            self.marks.clear();
+            self.anchor = i;
+        }
+        self.select(i);
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui) {
+        let n = if self.marks.is_empty() {
+            1
+        } else {
+            self.marks.len()
+        };
+        let what = if n == 1 {
+            String::new()
+        } else {
+            format!(" {} files", fmt_n(n))
+        };
+        if ui.button(format!("Move{what} to…  (Ctrl+M)")).clicked() {
+            self.open_move_dialog(false);
+            ui.close();
+        }
+        if ui.button(format!("Copy{what} to…  (Ctrl+C)")).clicked() {
+            self.open_move_dialog(true);
+            ui.close();
+        }
+        if ui.button(format!("Rename{what}…  (Ctrl+R)")).clicked() {
+            self.open_rename_dialog();
+            ui.close();
+        }
+        if ui.button(format!("Move{what} to trash  (Del)")).clicked() {
+            self.trash_targets();
+            ui.close();
+        }
+        if ui
+            .button(format!("Delete{what} permanently…  (Shift+Del)"))
+            .clicked()
+        {
+            self.open_delete_dialog();
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Select all  (Ctrl+A)").clicked() {
+            self.marks.select_all(self.listing.len());
+            ui.close();
+        }
+        if !self.marks.is_empty() && ui.button("Clear selection  (Esc)").clicked() {
+            self.marks.clear();
+            ui.close();
+        }
+    }
+
+    fn select(&mut self, i: usize) {
+        if self.listing.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let i = i.min(self.listing.len() - 1);
+        self.selected = i;
+        self.grid.ensure_visible = Some(i);
+        self.viewer.on_external_select(i);
+    }
+
+    /// Move the cursor (keyboard navigation) and update the selection.
+    fn move_cursor(&mut self, to: usize, sel: Sel) {
+        if self.listing.is_empty() {
+            return;
+        }
+        let to = to.min(self.listing.len() - 1);
+        match sel {
+            Sel::Clear => {
+                self.marks.clear();
+                self.anchor = to;
+            }
+            Sel::Extend => {
+                self.marks.clear();
+                self.marks.set_range(self.anchor, to);
+            }
+            Sel::Keep => {}
+        }
+        self.select(to);
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        // Quit works everywhere, even in dialogs and text fields. A normal
+        // close, so eframe still saves the settings.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if ctx.egui_wants_keyboard_input()
+            || !matches!(self.dialog, Dialog::None)
+            || egui::Popup::is_any_open(ctx)
+        {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Questionmark)) {
+            self.dialog = Dialog::Help;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.dialog = Dialog::Settings;
+            return;
+        }
+        // F1 / F2: previous / next image (both modes).
+        if !self.listing.is_empty() {
+            let n = self.listing.len();
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+                self.move_cursor((self.selected + 1).min(n - 1), Sel::Clear);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+                self.move_cursor(self.selected.saturating_sub(1), Sel::Clear);
+            }
+        }
+        // File operations and selection.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Delete)) {
+            self.open_delete_dialog();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+            self.trash_targets();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+            self.open_rename_dialog();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+            self.undo_last();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::M)) {
+            self.open_move_dialog(false);
+        }
+        // Ctrl+C: egui-winit delivers it as a clipboard Copy event, not a key.
+        let copy = ctx.input_mut(|i| {
+            let ev = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            i.consume_key(Modifiers::COMMAND, Key::C) || ev
+        });
+        if copy {
+            self.open_move_dialog(true);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+            self.marks.select_all(self.listing.len());
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space))
+            && !self.listing.is_empty()
+        {
+            self.marks.toggle(self.selected);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if !self.marks.is_empty() {
+                self.marks.clear();
+            } else if self.fullscreen {
+                self.set_fullscreen(ctx, false);
+            }
+        }
+        let stream = self.viewer.mode == Mode::Stream;
+        let cols = self.grid.cols.max(1) as i64;
+        let page = (cols * 4).max(1);
+        // Match the most specific modifiers first: egui's consume_key ignores
+        // extra Shift/Alt, so a NONE pattern would also eat Shift+key.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp))
+            && let Some(p) = self.dir.parent().map(Path::to_path_buf)
+        {
+            self.navigate(p, None);
+        }
+        let shift = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k));
+        let pressed = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+
+        // Cursor movement. Plain keys clear the selection, Shift extends it
+        // from the anchor, Ctrl moves the cursor and keeps it.
+        if !self.listing.is_empty() {
+            let n = self.listing.len() as i64;
+            let cur = self.selected as i64;
+            let rel = |d: i64| (cur + d).clamp(0, n - 1) as usize;
+            let mut keys = vec![
+                (Key::ArrowRight, rel(1)),
+                (Key::ArrowLeft, rel(-1)),
+                (Key::Home, 0),
+                (Key::End, (n - 1) as usize),
+            ];
+            if !stream {
+                keys.extend([
+                    (Key::ArrowDown, rel(cols)),
+                    (Key::ArrowUp, rel(-cols)),
+                    (Key::PageDown, rel(page)),
+                    (Key::PageUp, rel(-page)),
+                ]);
+            }
+            for (key, to) in keys {
+                for (mods, sel) in [
+                    (Modifiers::SHIFT, Sel::Extend),
+                    (Modifiers::COMMAND, Sel::Keep),
+                    (Modifiers::NONE, Sel::Clear),
+                ] {
+                    if ctx.input_mut(|i| i.consume_key(mods, key)) {
+                        self.move_cursor(to, sel);
+                    }
+                }
+            }
+        }
+        if stream {
+            // Image-by-image stepping through the stream.
+            if shift(Key::Space) || pressed(Key::PageUp) || pressed(Key::Backspace) {
+                self.viewer.pending_step -= 1;
+                self.marks.clear();
+            }
+            if pressed(Key::Space) || pressed(Key::PageDown) {
+                self.viewer.pending_step += 1;
+                self.marks.clear();
+            }
+            if pressed(Key::ArrowDown) {
+                self.viewer.pending_scroll += 80.0;
+            }
+            if pressed(Key::ArrowUp) {
+                self.viewer.pending_scroll -= 80.0;
+            }
+        } else if !self.listing.is_empty() {
+            let back = shift(Key::Space) || pressed(Key::Backspace);
+            let fwd = pressed(Key::Space);
+            let n = self.listing.len();
+            if self.viewer.fit_width {
+                // The viewer pages through tall images before moving on.
+                self.viewer.pending_step += fwd as i32 - back as i32;
+                if fwd || back {
+                    self.marks.clear();
+                }
+            } else {
+                if back {
+                    self.move_cursor(self.selected.saturating_sub(1), Sel::Clear);
+                }
+                if fwd {
+                    self.move_cursor((self.selected + 1).min(n - 1), Sel::Clear);
+                }
+            }
+        }
+        if pressed(Key::F) || pressed(Key::F11) || pressed(Key::Enter) {
+            self.set_fullscreen(ctx, !self.fullscreen);
+        }
+        if pressed(Key::Z) {
+            self.viewer.toggle_fit();
+        }
+        if pressed(Key::Num1) {
+            self.viewer.zoom_request = Some(ZoomReq::Actual);
+        }
+        if pressed(Key::Plus) || pressed(Key::Equals) {
+            self.viewer.zoom_request = Some(ZoomReq::In);
+        }
+        if pressed(Key::Minus) {
+            self.viewer.zoom_request = Some(ZoomReq::Out);
+        }
+        if pressed(Key::S) {
+            self.toggle_stream();
+        }
+        if pressed(Key::W) {
+            self.viewer.toggle_fit_width();
+        }
+        if pressed(Key::R) {
+            self.recursive = !self.recursive;
+            self.rescan();
+        }
+        if pressed(Key::D) {
+            let key = if self.sort.key == SortKey::Date {
+                SortKey::Name
+            } else {
+                SortKey::Date
+            };
+            self.set_sort(Sort { key, ..self.sort });
+        }
+        if pressed(Key::F5) {
+            self.rescan();
+            self.tree.reload();
+        }
+    }
+
+    fn toggle_stream(&mut self) {
+        self.viewer.mode = if self.viewer.mode == Mode::Stream {
+            Mode::Single
+        } else {
+            Mode::Stream
+        };
+        self.viewer.on_external_select(self.selected);
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .button("Up")
+                .on_hover_text("Parent folder (Alt+Up)")
+                .clicked()
+                && let Some(p) = self.dir.parent().map(Path::to_path_buf)
+            {
+                self.navigate(p, None);
+            }
+            let te = egui::TextEdit::singleline(&mut self.path_edit)
+                .hint_text("Folder or image path")
+                .desired_width(ui.available_width() - 470.0);
+            let r = ui.add(te);
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let p = PathBuf::from(self.path_edit.trim());
+                if p.is_dir() {
+                    self.navigate(p, None);
+                } else if p.is_file() {
+                    let d = p.parent().unwrap_or(Path::new("/")).to_path_buf();
+                    self.navigate(d, Some(p));
+                }
+            }
+            // Recent directories: a ▾ button whose list drops down below the
+            // path field, as wide as the field.
+            let mut go = None;
+            let button = ui
+                .add_enabled(self.recent_dirs.len() > 1, egui::Button::new("▾"))
+                .on_hover_text("Recent folders");
+            let field = r.rect.union(button.rect);
+            egui::Popup::menu(&button)
+                .anchor(egui::PopupAnchor::ParentRect(field))
+                .align(egui::RectAlign::BOTTOM_START)
+                .width(field.width())
+                .show(|ui| {
+                    ui.set_min_width(field.width());
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                        let home = dirs::home_dir();
+                        for d in self.recent_dirs.iter().filter(|d| **d != self.dir) {
+                            // Shorten the home directory to "~".
+                            let label = match home.as_deref().and_then(|h| d.strip_prefix(h).ok()) {
+                                Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+                                Some(rest) => format!("~/{}", rest.display()),
+                                None => d.display().to_string(),
+                            };
+                            if ui
+                                .add(egui::Button::new(label).truncate())
+                                .on_hover_text(d.display().to_string())
+                                .clicked()
+                            {
+                                go = Some(d.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            if let Some(d) = go {
+                if d.is_dir() {
+                    self.navigate(d, None);
+                } else {
+                    self.recent_dirs.retain(|x| *x != d);
+                    self.message = Some(Message {
+                        text: format!("{} no longer exists", d.display()),
+                        details: vec![],
+                        error: true,
+                        at: Instant::now(),
+                    });
+                }
+            }
+            if ui
+                .checkbox(&mut self.recursive, "Recursive")
+                .on_hover_text("Include subfolders (R)")
+                .changed()
+            {
+                self.rescan();
+            }
+            let mut stream = self.viewer.mode == Mode::Stream;
+            if ui
+                .checkbox(&mut stream, "Stream")
+                .on_hover_text("Scrollable stream of images (S)")
+                .changed()
+            {
+                self.toggle_stream();
+            }
+            // Zoom / fit: shows the current state, also lets you pick one.
+            let current = self.viewer.fit_mode();
+            let text = match self.viewer.manual_zoom_pct() {
+                Some(p) => format!("{p:.0} %"),
+                None => current.label().to_string(),
+            };
+            let manual = self.viewer.manual_zoom_pct().is_some();
+            egui::ComboBox::from_id_salt("fit")
+                .selected_text(text)
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for m in FitMode::ALL {
+                        if ui
+                            .selectable_label(!manual && m == current, m.label())
+                            .clicked()
+                        {
+                            self.viewer.set_fit_mode(m);
+                        }
+                    }
+                    let single = self.viewer.mode == Mode::Single;
+                    if ui
+                        .add_enabled(single, egui::Button::selectable(false, "100 %"))
+                        .clicked()
+                    {
+                        self.viewer.zoom_request = Some(ZoomReq::Actual);
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Zoom: Z fit / fit and enlarge small images, W fit width, \
+                     1 100 %, +/- or Ctrl+wheel zoom",
+                );
+            let mut sort = self.sort;
+            egui::ComboBox::from_id_salt("sort")
+                .selected_text(match sort.key {
+                    SortKey::Name => "Name",
+                    SortKey::Date => "Date",
+                })
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut sort.key, SortKey::Name, "Name");
+                    ui.selectable_value(&mut sort.key, SortKey::Date, "Date modified");
+                })
+                .response
+                .on_hover_text("Sort files and folders (D toggles)");
+            if ui
+                .selectable_label(
+                    sort.descending,
+                    if sort.descending { "Desc" } else { "Asc" },
+                )
+                .on_hover_text("Reverse sort order")
+                .clicked()
+            {
+                sort.descending = !sort.descending;
+            }
+            self.set_sort(sort);
+            if ui.checkbox(&mut self.show_hidden, "Hidden").changed() {
+                self.tree.show_hidden = self.show_hidden;
+                self.tree.reload();
+                self.rescan();
+            }
+        });
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui) {
+        // Date of the current image (from the listing, or one stat per change).
+        if !self.listing.is_empty() {
+            let i = self.selected;
+            let key = key_for(&self.listing, i);
+            if self.date_cache.as_ref().is_none_or(|(k, ..)| *k != key) {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::metadata(self.listing.path(i)).ok();
+                let mtime = self.listing.mtime(i).or_else(|| {
+                    let m = meta.as_ref()?;
+                    Some(m.mtime() * 1_000_000_000 + m.mtime_nsec())
+                });
+                self.date_cache = Some((
+                    key,
+                    mtime.map(fmt_time).unwrap_or_default(),
+                    meta.map(|m| m.len()),
+                ));
+            }
+        }
+        ui.horizontal(|ui| {
+            if let Some(job) = &self.op {
+                ui.spinner();
+                ui.label(format!(
+                    "{}… {} / {}",
+                    job.kind.verb(),
+                    fmt_n(job.progress.load(Ordering::Relaxed)),
+                    fmt_n(job.total)
+                ));
+                if ui.small_button("Cancel").clicked() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                ui.separator();
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            } else if let Some(m) = &self.message {
+                let ttl = if m.error { 30 } else { 8 };
+                if m.at.elapsed() < Duration::from_secs(ttl) {
+                    let mut rt = egui::RichText::new(&m.text);
+                    if m.error {
+                        rt = rt.color(ui.visuals().warn_fg_color);
+                    }
+                    let max_w = (ui.available_width() * 0.5).max(200.0);
+                    let r = ui.scope(|ui| {
+                        ui.set_max_width(max_w);
+                        ui.add(egui::Label::new(rt).truncate())
+                    });
+                    let r = r.inner;
+                    if !m.details.is_empty() {
+                        r.on_hover_ui(|ui| {
+                            for d in m.details.iter().take(30) {
+                                ui.label(d);
+                            }
+                            if m.details.len() > 30 {
+                                ui.label(format!("… and {} more", m.details.len() - 30));
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
+            }
+            if !self.marks.is_empty() {
+                ui.strong(format!("{} selected", fmt_n(self.marks.len())));
+                ui.separator();
+            }
+            if let Some(job) = &self.scan {
+                ui.spinner();
+                ui.label(format!(
+                    "Scanning… {} images in {} folders",
+                    fmt_n(job.progress.files.load(Ordering::Relaxed)),
+                    fmt_n(job.progress.dirs.load(Ordering::Relaxed))
+                ));
+                ui.separator();
+            }
+            let l = &self.listing;
+            if l.is_empty() {
+                ui.label("No images");
+            } else {
+                let i = self.selected;
+                // Total size of the listed images; "…" while counting.
+                let total = match (&self.sizes, &self.size_job) {
+                    (Some(s), _) if s.listing_id == l.id => {
+                        format!(" ({} total)", crate::sizes::fmt_size(s.total))
+                    }
+                    (_, Some(j)) if j.listing_id == l.id => {
+                        ui.ctx().request_repaint_after(Duration::from_millis(200));
+                        let c = j.counted.load(Ordering::Relaxed);
+                        format!(" ({}… total)", crate::sizes::fmt_size(c))
+                    }
+                    _ => String::new(),
+                };
+                ui.label(format!("{} / {}{total}", fmt_n(i + 1), fmt_n(l.len())));
+                ui.separator();
+                let shown = if l.recursive {
+                    l.path(i)
+                        .strip_prefix(&l.root)
+                        .map_or_else(|_| l.path(i), Path::to_path_buf)
+                        .display()
+                        .to_string()
+                } else {
+                    l.name(i).into_owned()
+                };
+                ui.label(shown);
+                if let Some(FullEntry::Ready(f)) = self.full.peek(key_for(l, i)) {
+                    ui.separator();
+                    ui.label(format!("{}×{}", f.orig[0], f.orig[1]));
+                }
+                if let Some((_, _, Some(size))) = &self.date_cache {
+                    ui.separator();
+                    ui.label(crate::sizes::fmt_size(*size));
+                }
+                if let Some((_, d, _)) = self.date_cache.as_ref().filter(|(_, d, _)| !d.is_empty())
+                {
+                    ui.separator();
+                    ui.label(d);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some((d, n)) = self.last_scan.filter(|_| self.debug) {
+                    ui.weak(format!(
+                        "listed {} in {:.0} ms",
+                        fmt_n(n),
+                        d.as_secs_f64() * 1000.0
+                    ));
+                }
+                if self.debug && !self.frame_times.is_empty() {
+                    let max = self.frame_times.iter().max().unwrap();
+                    let avg = self.frame_times.iter().map(|&x| x as u64).sum::<u64>()
+                        / self.frame_times.len() as u64;
+                    ui.weak(format!("ui: avg {avg} µs, max {max} µs"));
+                }
+                let p = self.thumbs.pending();
+                if p > 0 {
+                    ui.weak(format!("thumbnails: {p} queued"));
+                }
+            });
+        });
+    }
+}
+
+/// Format ns-since-epoch as local "YYYY-MM-DD HH:MM:SS".
+fn fmt_time(ns: i64) -> String {
+    let t: libc::time_t = ns.div_euclid(1_000_000_000);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r writes into our tm.
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return String::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+fn fmt_n(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, SETTINGS_KEY, &self.settings());
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let t0 = std::time::Instant::now();
+        self.frame_ui(ui);
+        if self.debug {
+            let us = t0.elapsed().as_micros();
+            self.frame_times.push_back(us as u32);
+            if self.frame_times.len() > 120 {
+                self.frame_times.pop_front();
+            }
+        }
+    }
+}
+
+impl App {
+    fn frame_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.poll_scan();
+        self.poll_sizes();
+        self.poll_op();
+        self.thumbs.poll(&ctx);
+        self.full.poll(&ctx);
+        self.handle_keys(&ctx);
+        let ppp = ctx.pixels_per_point();
+        self.thumbs
+            .set_flavor(Flavor::for_pixels(self.thumb_pt * ppp));
+
+        let listing = self.listing.clone();
+        let mut grid_order = Vec::new();
+        let mut grid_visible = (0, 0);
+        if !self.fullscreen {
+            egui::Panel::top("toolbar").show(ui, |ui| {
+                ui.add_space(2.0);
+                self.toolbar(ui);
+                ui.add_space(2.0);
+            });
+            egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
+            egui::Panel::left("side")
+                .resizable(true)
+                .default_size(380.0)
+                .size_range(160.0..=2000.0)
+                .show(ui, |ui| {
+                    egui::Panel::top("tree")
+                        .resizable(true)
+                        .default_size(260.0)
+                        .size_range(60.0..=4000.0)
+                        .show(ui, |ui| {
+                            let out = self.tree.ui(ui);
+                            if let Some(dir) = out.clicked.filter(|d| *d != self.dir) {
+                                self.navigate(dir, None);
+                            }
+                            if let Some((dir, files)) =
+                                out.dropped.filter(|(_, f)| f.listing_id == self.listing.id)
+                            {
+                                self.start_op(
+                                    OpKind::Move(dir),
+                                    files.items.clone(),
+                                    files.listing_id,
+                                );
+                            }
+                        });
+                    let sel = (!listing.is_empty()).then_some(self.selected);
+                    let out = grid_ui(
+                        ui,
+                        &mut self.grid,
+                        &listing,
+                        sel,
+                        &self.marks,
+                        self.thumb_pt,
+                        &mut self.thumbs,
+                    );
+                    let mods = ui.input(|i| i.modifiers);
+                    if let Some(i) = out.clicked {
+                        self.grid_click(i, mods);
+                    }
+                    if let Some(i) = out.secondary_clicked.filter(|&i| !self.marks.contains(i)) {
+                        self.grid_click(i, Modifiers::NONE);
+                    }
+                    if let Some(i) = out.drag_from {
+                        let items = if self.marks.contains(i) {
+                            self.targets()
+                        } else {
+                            vec![(i, listing.path(i))]
+                        };
+                        DragAndDrop::set_payload(
+                            &ctx,
+                            DragFiles {
+                                listing_id: listing.id,
+                                items,
+                            },
+                        );
+                    }
+                    if !listing.is_empty() {
+                        out.response.context_menu(|ui| self.context_menu(ui));
+                    }
+                    if let Some(i) = out.double_clicked {
+                        self.select(i);
+                        self.set_fullscreen(&ctx, true);
+                    }
+                    grid_order = out.order;
+                    grid_visible = out.visible;
+                });
+        }
+        let mut wanted = Vec::new();
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let sel = (!listing.is_empty()).then_some(self.selected);
+            self.viewer.pinch = self
+                .pinch
+                .as_ref()
+                .and_then(|p| p.take(ui.ctx().pixels_per_point()));
+            let out = self
+                .viewer
+                .ui(ui, &listing, sel, &mut self.full, &mut self.thumbs);
+            if let Some(i) = out.select {
+                self.selected = i;
+                if self.marks.is_empty() {
+                    self.anchor = i;
+                }
+                self.grid.ensure_visible = Some(i);
+            }
+            wanted = out.wanted;
+        });
+
+        // Thumbnails: grid first; in fullscreen, those near the current image
+        // (used as instant previews while the full image decodes).
+        if !listing.is_empty() {
+            if self.fullscreen || grid_order.is_empty() {
+                let s = self.selected;
+                let lo = s.saturating_sub(8);
+                let hi = (s + 16).min(listing.len());
+                grid_order = (s..hi).chain((lo..s).rev()).collect();
+                grid_visible = (lo, hi);
+            }
+            self.thumbs.request(&listing, &grid_order, grid_visible);
+            self.full.request(&listing, &wanted);
+        }
+        if self.scan.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Drag feedback next to the pointer.
+        if let (Some(p), Some(pos)) = (
+            DragAndDrop::payload::<DragFiles>(&ctx),
+            ctx.pointer_hover_pos(),
+        ) {
+            let n = p.items.len();
+            let text = if n == 1 {
+                "Move 1 file".to_string()
+            } else {
+                format!("Move {} files", fmt_n(n))
+            };
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("dnd"),
+            ));
+            let galley = painter.layout_no_wrap(
+                text,
+                egui::FontId::proportional(13.0),
+                egui::Color32::WHITE,
+            );
+            let rect =
+                egui::Rect::from_min_size(pos + egui::vec2(14.0, 10.0), galley.size()).expand(5.0);
+            painter.rect_filled(rect, 4.0, ctx.global_style().visuals.selection.bg_fill);
+            painter.galley(
+                rect.min + egui::vec2(5.0, 5.0),
+                galley,
+                egui::Color32::WHITE,
+            );
+        }
+        self.dialogs(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests;

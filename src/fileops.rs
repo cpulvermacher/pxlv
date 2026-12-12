@@ -1,0 +1,684 @@
+//! File operations: move to trash, delete permanently, move or copy to a
+//! directory, rename, and undoing the last move, copy, trash or rename.
+//!
+//! Operations run on a background thread and report which entries were
+//! processed, so the UI can update the listing without rescanning.
+//! Moves never overwrite an existing file: same-filesystem moves use
+//! `renameat2(RENAME_NOREPLACE)`; cross-filesystem moves copy (preserving
+//! permissions and timestamps, so date sorting is unaffected), fsync, and only
+//! then delete the source. Thumbnails in the shared cache are moved along or
+//! removed.
+
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crossbeam_channel::Receiver;
+
+use crate::thumbs::ThumbCache;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    Trash,
+    Delete,
+    Move(PathBuf),
+    /// Copy into a directory, keeping names. Never overwrites; permissions
+    /// and timestamps are preserved (date sorting).
+    Copy(PathBuf),
+    /// Undo of a copy: move the copies to the trash.
+    UndoCopy,
+    /// New path for each item, in item order. Renames stay in the same
+    /// directory and never overwrite; when a new name is another item's
+    /// current name (swaps, shifted numbering), that item goes through a
+    /// temporary name first.
+    Rename(Arc<Vec<PathBuf>>),
+    /// Undo of a move or rename: put each item back at the given path (in
+    /// item order). Never overwrites.
+    Restore(Arc<Vec<PathBuf>>),
+    /// Undo of a trash: restore the most recently trashed file of each item's
+    /// original path from the trash. Never overwrites.
+    Untrash,
+}
+
+impl OpKind {
+    pub fn verb(&self) -> &'static str {
+        match self {
+            OpKind::Trash => "Moving to trash",
+            OpKind::Delete => "Deleting",
+            OpKind::Move(_) => "Moving",
+            OpKind::Copy(_) => "Copying",
+            OpKind::Rename(_) => "Renaming",
+            OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => "Undoing",
+        }
+    }
+}
+
+/// Files being dragged from the grid (drag-and-drop payload).
+pub struct DragFiles {
+    pub listing_id: u64,
+    pub items: Vec<(usize, PathBuf)>,
+}
+
+pub struct OpResult {
+    /// Listing indices that were processed successfully.
+    pub done: Vec<usize>,
+    /// Rename and undo: the new path of each `done` entry.
+    pub new_paths: Vec<PathBuf>,
+    /// Move, copy, rename, trash: (original path, current path) of each
+    /// processed file, for undo (copy: the copy). Trashed files keep their
+    /// original path here.
+    pub undo: Vec<(PathBuf, PathBuf)>,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+}
+
+pub struct OpJob {
+    pub kind: OpKind,
+    pub listing_id: u64,
+    pub total: usize,
+    pub progress: Arc<AtomicUsize>,
+    pub cancel: Arc<AtomicBool>,
+    pub rx: Receiver<OpResult>,
+}
+
+impl OpJob {
+    pub fn start(
+        kind: OpKind,
+        listing_id: u64,
+        items: Vec<(usize, PathBuf)>,
+        thumbs: Arc<ThumbCache>,
+        notify: impl Fn() + Send + 'static,
+    ) -> OpJob {
+        let progress = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let total = items.len();
+        let (k, p, c) = (kind.clone(), progress.clone(), cancel.clone());
+        std::thread::Builder::new()
+            .name("fileop".into())
+            .spawn(move || {
+                let r = run(&k, items, &thumbs, &p, &c);
+                let _ = tx.send(r);
+                notify();
+            })
+            .expect("spawn fileop thread");
+        OpJob {
+            kind,
+            listing_id,
+            total,
+            progress,
+            cancel,
+            rx,
+        }
+    }
+}
+
+fn run(
+    kind: &OpKind,
+    items: Vec<(usize, PathBuf)>,
+    thumbs: &ThumbCache,
+    progress: &AtomicUsize,
+    cancel: &AtomicBool,
+) -> OpResult {
+    let mut res = OpResult {
+        done: Vec::with_capacity(items.len()),
+        new_paths: Vec::new(),
+        undo: Vec::new(),
+        errors: Vec::new(),
+        cancelled: false,
+    };
+    match kind {
+        OpKind::Rename(targets) => {
+            rename_all(&items, targets, thumbs, progress, cancel, &mut res);
+            return res;
+        }
+        // Undoing a rename: back to the old names in the same directory, with
+        // the same handling of swapped names.
+        OpKind::Restore(targets)
+            if items
+                .iter()
+                .zip(targets.iter())
+                .all(|((_, p), t)| p.parent() == t.parent()) =>
+        {
+            rename_all(&items, targets, thumbs, progress, cancel, &mut res);
+            return res;
+        }
+        OpKind::Untrash => {
+            untrash_all(&items, progress, cancel, &mut res);
+            return res;
+        }
+        _ => {}
+    }
+    for (k, (i, path)) in items.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            res.cancelled = true;
+            break;
+        }
+        let r = match kind {
+            OpKind::Trash | OpKind::UndoCopy => {
+                trash::delete(&path).map_err(|e| e.to_string()).map(|()| {
+                    thumbs.remove(&path);
+                    res.undo.push((path.clone(), path.clone()));
+                })
+            }
+            OpKind::Copy(dir) => copy_file(&path, dir)
+                .map_err(|e| e.to_string())
+                .map(|dest| res.undo.push((path.clone(), dest))),
+            OpKind::Delete => fs::remove_file(&path)
+                .map_err(|e| e.to_string())
+                .map(|()| thumbs.remove(&path)),
+            OpKind::Move(dir) => move_file(&path, dir)
+                .map_err(|e| e.to_string())
+                .map(|dest| {
+                    thumbs.relocate(&path, &dest);
+                    res.undo.push((path.clone(), dest));
+                }),
+            // Undoing a move: back into the original directory.
+            OpKind::Restore(targets) => {
+                let target = &targets[k];
+                match target.parent() {
+                    Some(dir) if target.file_name() == path.file_name() => move_file(&path, dir)
+                        .map_err(|e| e.to_string())
+                        .map(|dest| {
+                            thumbs.relocate(&path, &dest);
+                            res.new_paths.push(dest);
+                        }),
+                    _ => Err(format!("cannot move back to {}", target.display())),
+                }
+            }
+            OpKind::Rename(_) | OpKind::Untrash => unreachable!(),
+        };
+        match r {
+            Ok(()) => res.done.push(i),
+            Err(e) => res.errors.push(format!("{}: {e}", file_name(&path))),
+        }
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+    res
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// Restore each item's original path (`items[k].1`) from the trash: the most
+/// recently trashed file that came from there. Never overwrites.
+fn untrash_all(
+    items: &[(usize, PathBuf)],
+    progress: &AtomicUsize,
+    cancel: &AtomicBool,
+    res: &mut OpResult,
+) {
+    use std::collections::HashMap;
+    let trashed = match trash::os_limited::list() {
+        Ok(t) => t,
+        Err(e) => {
+            res.errors.push(format!("cannot read the trash: {e}"));
+            return;
+        }
+    };
+    let wanted: HashMap<&Path, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(k, (_, p))| (p.as_path(), k))
+        .collect();
+    let mut found: Vec<Option<trash::TrashItem>> = vec![None; items.len()];
+    for t in trashed {
+        let orig = t.original_path();
+        if let Some(&k) = wanted.get(orig.as_path())
+            && found[k]
+                .as_ref()
+                .is_none_or(|f| f.time_deleted <= t.time_deleted)
+        {
+            found[k] = Some(t);
+        }
+    }
+    for ((i, path), t) in items.iter().zip(found) {
+        if cancel.load(Ordering::Relaxed) {
+            res.cancelled = true;
+            break;
+        }
+        let r = match t {
+            None => Err("no longer in the trash".to_string()),
+            Some(t) => trash::os_limited::restore_all([t]).map_err(|e| match e {
+                trash::Error::RestoreCollision { .. } => "already exists".to_string(),
+                e => e.to_string(),
+            }),
+        };
+        match r {
+            Ok(()) => {
+                res.done.push(*i);
+                res.new_paths.push(path.clone());
+            }
+            Err(e) => res.errors.push(format!("{}: {e}", file_name(path))),
+        }
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Rename `items[k].1` to `targets[k]` (same directory). See `OpKind::Rename`.
+fn rename_all(
+    items: &[(usize, PathBuf)],
+    targets: &[PathBuf],
+    thumbs: &ThumbCache,
+    progress: &AtomicUsize,
+    cancel: &AtomicBool,
+    res: &mut OpResult,
+) {
+    use std::collections::HashSet;
+    let sources: HashSet<&Path> = items.iter().map(|(_, p)| p.as_path()).collect();
+    // Phase 1: move items whose new name is still taken by another item out
+    // of the way.
+    let mut from: Vec<Option<PathBuf>> = Vec::with_capacity(items.len());
+    for (k, ((_, src), dst)) in items.iter().zip(targets).enumerate() {
+        if dst != src && sources.contains(dst.as_path()) {
+            let tmp = src.with_file_name(format!(".pxlv-rename-{}-{k}.tmp", std::process::id()));
+            match rename_noreplace(src, &tmp) {
+                Ok(()) => from.push(Some(tmp)),
+                Err(e) => {
+                    res.errors.push(format!("{}: {e}", file_name(src)));
+                    from.push(None);
+                }
+            }
+        } else {
+            from.push(Some(src.clone()));
+        }
+    }
+    // Phase 2: final names. Direct renames first: they free the names the
+    // temporarily renamed items are waiting for.
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&k| from[k].as_ref().is_some_and(|f| *f != items[k].1));
+    for k in order {
+        let ((i, src), dst) = (&items[k], &targets[k]);
+        let Some(from) = from[k].clone() else {
+            progress.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let cancelled = cancel.load(Ordering::Relaxed);
+        res.cancelled |= cancelled;
+        let r = if cancelled {
+            Err(io::Error::other("cancelled"))
+        } else if from == *dst {
+            Ok(()) // name unchanged
+        } else {
+            rename_noreplace(&from, dst)
+        };
+        match r {
+            Ok(()) => {
+                if src != dst {
+                    thumbs.relocate(src, dst);
+                    res.undo.push((src.clone(), dst.clone()));
+                }
+                res.done.push(*i);
+                res.new_paths.push(dst.clone());
+            }
+            Err(e) => {
+                // Put a temporarily renamed file back.
+                if from != *src && rename_noreplace(&from, src).is_err() {
+                    res.errors.push(format!(
+                        "{}: {e}; left as {}",
+                        file_name(src),
+                        file_name(&from)
+                    ));
+                } else if !cancelled {
+                    res.errors.push(format!("{}: {e}", file_name(src)));
+                }
+            }
+        }
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `rename(from, to)` that fails instead of replacing an existing `to`.
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    let (s, d) = (cstr(from)?, cstr(to)?);
+    // SAFETY: valid NUL-terminated paths.
+    let r = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            s.as_ptr(),
+            libc::AT_FDCWD,
+            d.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "already exists",
+        )),
+        // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS).
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "already exists",
+                ));
+            }
+            fs::rename(from, to)
+        }
+        _ => Err(err),
+    }
+}
+
+/// New file name for `path` from a batch-rename `template`: `{name}` is the
+/// current name without its extension, `{ext}` the extension including the
+/// dot (empty if there is none).
+pub fn apply_template(template: &str, path: &Path) -> Result<String, String> {
+    let utf8 = |s: &std::ffi::OsStr| {
+        s.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{}: name is not valid UTF-8", file_name(path)))
+    };
+    let stem = path.file_stem().map(utf8).transpose()?.unwrap_or_default();
+    let ext = match path.extension() {
+        Some(e) => format!(".{}", utf8(e)?),
+        None => String::new(),
+    };
+    let name = template.replace("{name}", &stem).replace("{ext}", &ext);
+    check_name(&name)?;
+    Ok(name)
+}
+
+/// Whether `name` is usable as a file name.
+pub fn check_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name == "." || name == ".." {
+        Err("Name is empty".into())
+    } else if name.contains('/') || name.contains('\0') {
+        Err("Name must not contain \"/\"".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn cstr(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// Move `src` into directory `dir`, keeping its name. Never overwrites.
+/// Returns the destination path.
+pub fn move_file(src: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let name = src
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let dest = dir.join(name);
+    if dest == src {
+        return Err(io::Error::other("source and destination are the same"));
+    }
+    let (s, d) = (cstr(src)?, cstr(&dest)?);
+    // SAFETY: valid NUL-terminated paths.
+    let r = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            s.as_ptr(),
+            libc::AT_FDCWD,
+            d.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 {
+        return Ok(dest);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "already exists in destination",
+        )),
+        Some(libc::EXDEV) => copy_then_remove(src, &dest).map(|()| dest),
+        // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS).
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            if fs::symlink_metadata(&dest).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "already exists in destination",
+                ));
+            }
+            match fs::rename(src, &dest) {
+                Ok(()) => Ok(dest),
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                    copy_then_remove(src, &dest).map(|()| dest)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        _ => Err(err),
+    }
+}
+
+/// Copy `src` into directory `dir`, keeping its name. Never overwrites.
+/// Returns the destination path.
+pub fn copy_file(src: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let name = src
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let dest = dir.join(name);
+    if dest == src {
+        return Err(io::Error::other("source and destination are the same"));
+    }
+    copy_to(src, &dest)?;
+    Ok(dest)
+}
+
+fn copy_then_remove(src: &Path, dest: &Path) -> io::Result<()> {
+    copy_to(src, dest)?;
+    fs::remove_file(src)
+}
+
+/// Copy `src` to the new file `dest` (never overwrites), with permissions and
+/// timestamps, fsynced, and checked to be complete.
+fn copy_to(src: &Path, dest: &Path) -> io::Result<()> {
+    let meta = fs::metadata(src)?;
+    let res = (|| {
+        let mut input = fs::File::open(src)?;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true) // never overwrite
+            .mode(meta.permissions().mode() & 0o7777)
+            .open(dest)?;
+        io::copy(&mut input, &mut out)?;
+        out.set_times(
+            fs::FileTimes::new()
+                .set_accessed(meta.accessed()?)
+                .set_modified(meta.modified()?),
+        )?;
+        out.sync_all()
+    })();
+    if let Err(e) = res {
+        // Only remove what we created (create_new failed => not ours).
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(dest);
+            return Err(e);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "already exists in destination",
+        ));
+    }
+    // Paranoia: make sure we copied everything (before a move deletes the
+    // source).
+    if fs::metadata(dest)?.size() != meta.size() {
+        let _ = fs::remove_file(dest);
+        return Err(io::Error::other("copy is incomplete"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_never_overwrites() {
+        let d = std::env::temp_dir().join(format!("pxlv-move-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::write(d.join("a.jpg"), b"aaa").unwrap();
+        fs::write(d.join("b.jpg"), b"new").unwrap();
+        fs::write(d.join("dst/b.jpg"), b"old").unwrap();
+
+        assert_eq!(
+            move_file(&d.join("a.jpg"), &d.join("dst")).unwrap(),
+            d.join("dst/a.jpg")
+        );
+        assert!(!d.join("a.jpg").exists());
+        assert_eq!(fs::read(d.join("dst/a.jpg")).unwrap(), b"aaa");
+
+        let e = move_file(&d.join("b.jpg"), &d.join("dst")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(d.join("dst/b.jpg")).unwrap(), b"old");
+        assert!(d.join("b.jpg").exists());
+
+        assert!(move_file(&d.join("dst/a.jpg"), &d.join("dst")).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copy_never_overwrites_and_keeps_mtime() {
+        let d = std::env::temp_dir().join(format!("pxlv-copyfile-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::write(d.join("a.jpg"), b"aaa").unwrap();
+        fs::write(d.join("b.jpg"), b"new").unwrap();
+        fs::write(d.join("dst/b.jpg"), b"old").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(d.join("a.jpg"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let dest = copy_file(&d.join("a.jpg"), &d.join("dst")).unwrap();
+        assert_eq!(dest, d.join("dst/a.jpg"));
+        assert_eq!(fs::read(&dest).unwrap(), b"aaa");
+        assert!(d.join("a.jpg").exists());
+        assert_eq!(fs::metadata(&dest).unwrap().modified().unwrap(), old);
+
+        let e = copy_file(&d.join("b.jpg"), &d.join("dst")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(d.join("dst/b.jpg")).unwrap(), b"old");
+        assert!(copy_file(&d.join("a.jpg"), &d).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn rename(items: &[PathBuf], targets: &[PathBuf]) -> OpResult {
+        let items: Vec<(usize, PathBuf)> = items.iter().cloned().enumerate().collect();
+        let mut res = OpResult {
+            done: vec![],
+            new_paths: vec![],
+            undo: vec![],
+            errors: vec![],
+            cancelled: false,
+        };
+        let thumbs = ThumbCache::with_base(std::env::temp_dir().join("pxlv-rename-thumbs"));
+        rename_all(
+            &items,
+            targets,
+            &thumbs,
+            &AtomicUsize::new(0),
+            &AtomicBool::new(false),
+            &mut res,
+        );
+        res
+    }
+
+    #[test]
+    fn rename_swaps_shifts_and_never_overwrites() {
+        let d = std::env::temp_dir().join(format!("pxlv-rename-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n);
+        for (n, c) in [
+            ("a", "A"),
+            ("b", "B"),
+            ("1", "one"),
+            ("2", "two"),
+            ("x", "X"),
+            ("keep", "K"),
+        ] {
+            fs::write(p(n), c).unwrap();
+        }
+        // Swap a <-> b, shift 1 -> 2 -> 3, and x -> keep (taken by a file
+        // outside the batch: must fail and leave both untouched).
+        let res = rename(
+            &[p("a"), p("b"), p("1"), p("2"), p("x")],
+            &[p("b"), p("a"), p("2"), p("3"), p("keep")],
+        );
+        let mut done = res.done.clone();
+        done.sort();
+        assert_eq!(done, vec![0, 1, 2, 3]);
+        assert_eq!(res.errors.len(), 1, "{:?}", res.errors);
+        assert_eq!(fs::read_to_string(p("a")).unwrap(), "B");
+        assert_eq!(fs::read_to_string(p("b")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(p("2")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(p("3")).unwrap(), "two");
+        assert!(!p("1").exists());
+        assert_eq!(fs::read_to_string(p("x")).unwrap(), "X");
+        assert_eq!(fs::read_to_string(p("keep")).unwrap(), "K");
+        // No temporary files left behind.
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 6);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_template() {
+        let t = |tpl, f| apply_template(tpl, Path::new(f));
+        assert_eq!(t("{name}{ext}", "/d/img.jpg").unwrap(), "img.jpg");
+        assert_eq!(t("x_{name}_y{ext}", "/d/img.jpg").unwrap(), "x_img_y.jpg");
+        assert_eq!(t("{name}.jpeg", "/d/img.jpg").unwrap(), "img.jpeg");
+        assert_eq!(
+            t("{name}{name}{ext}", "/d/a.tar.gz").unwrap(),
+            "a.tara.tar.gz"
+        );
+        assert_eq!(t("{name}{ext}", "/d/noext").unwrap(), "noext");
+        assert_eq!(t("{name}", "/d/img.jpg").unwrap(), "img");
+        assert!(t("", "/d/noext").is_err());
+        assert!(t("a/{name}", "/d/img.jpg").is_err());
+        let bad = std::ffi::OsStr::from_bytes(b"/d/bad\xff.jpg");
+        assert!(apply_template("{name}{ext}", Path::new(bad)).is_err());
+        assert!(check_name("..").is_err());
+        assert!(check_name(" ok ").is_ok());
+    }
+
+    #[test]
+    fn cross_device_copy_preserves_mtime() {
+        let d = std::env::temp_dir().join(format!("pxlv-copy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let src = d.join("s.jpg");
+        fs::write(&src, b"hello").unwrap();
+        let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+
+        copy_then_remove(&src, &d.join("t.jpg")).unwrap();
+        let m = fs::metadata(d.join("t.jpg")).unwrap();
+        assert_eq!(m.modified().unwrap(), t);
+        assert_eq!(m.permissions().mode() & 0o777, 0o640);
+        assert!(!src.exists());
+
+        fs::write(&src, b"x").unwrap();
+        assert!(copy_then_remove(&src, &d.join("t.jpg")).is_err());
+        assert_eq!(fs::read(d.join("t.jpg")).unwrap(), b"hello");
+        assert!(src.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+}

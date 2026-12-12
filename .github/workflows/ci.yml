@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  # Branches only: a release tag points at a commit CI already checked.
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+  # Weekly: new advisories can appear for dependencies that didn't change
+  # (only the audit job runs on the schedule).
+  schedule:
+    - cron: "17 5 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # Prebuilt binary (seconds) instead of compiling cargo-audit each run.
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-audit@0.23.0
+      # Known vulnerabilities in Cargo.lock (RustSec advisory database) fail
+      # the job; unmaintained / yanked crates are reported as warnings.
+      - run: cargo audit
+
+  check:
+    name: fmt, clippy, test
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    # Official Rust image (Debian trixie, slim) for its system packages; builds
+    # with the current stable toolchain.
+    container: rust:1-slim-trixie
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install system libraries
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends pkg-config libdav1d-dev cmake make nasm g++
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c rustfmt,clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Part of the cache key: bump when what gets built changes, so a
+          # fresh cache is saved (an exact key hit never re-saves).
+          key: dev-profile-2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # Dev profile: dependencies are optimized there too (see Cargo.toml), so
+      # the tests run fast without the cost of an LTO build. The optimized
+      # release build is done by the release workflow.
+      - name: Test
+        run: cargo test --locked

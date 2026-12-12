@@ -1,0 +1,472 @@
+//! Lazily-loaded folder tree. Children are listed on background threads, and
+//! only the visible rows are laid out, so huge directories never block the UI.
+//! Each visible row shows a tiny thumbnail of an image in that folder.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crossbeam_channel::{Receiver, Sender};
+use egui::{ColorImage, Sense, TextureHandle, TextureOptions, Ui, Vec2};
+
+use crate::decode;
+use crate::fileops::DragFiles;
+use crate::pool::{Job, Pool};
+use crate::scan::{self, Sort};
+use crate::thumbs::{Flavor, ThumbCache, ThumbOutcome};
+
+/// Folder thumbnails: a tiny image of some picture directly in each folder,
+/// for the visible tree rows only. Found on a low-priority worker (one
+/// `getdents` call for most folders, no full scan), from the shared
+/// thumbnail cache.
+struct DirThumbs {
+    pool: Pool<Option<ColorImage>>,
+    cache: Arc<ThumbCache>,
+    /// Per folder (path hash): its thumbnail, or `None` if it has no image.
+    done: HashMap<u64, Option<TextureHandle>>,
+    /// Folders requested last frame (skip re-queuing when unchanged).
+    sig: Vec<u64>,
+}
+
+/// Pixel size the folder thumbnails are scaled to (fits a tree row).
+const DIR_THUMB_PX: u32 = 32;
+/// Entries read looking for an image before giving up on a folder.
+const DIR_THUMB_SCAN_LIMIT: usize = 100_000;
+
+fn path_key(p: &Path) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    p.hash(&mut h);
+    h.finish()
+}
+
+impl DirThumbs {
+    fn new(ctx: &egui::Context, cache: Arc<ThumbCache>) -> Self {
+        let c = ctx.clone();
+        DirThumbs {
+            pool: Pool::new("dirthumb", 1, 10, move || c.request_repaint()),
+            cache,
+            done: HashMap::new(),
+            sig: vec![],
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok((key, img)) = self.pool.rx.try_recv() {
+            let tex = img.map(|img| ctx.load_texture("dirthumb", img, TextureOptions::LINEAR));
+            self.done.insert(key, tex);
+        }
+        // Bounded memory (tiny textures; a few thousand is ~16 MB).
+        if self.done.len() > 4000 {
+            self.done.clear();
+        }
+    }
+
+    fn get(&self, key: u64) -> Option<&TextureHandle> {
+        self.done.get(&key).and_then(Option::as_ref)
+    }
+
+    /// Request thumbnails for these folders (visible rows), most important
+    /// first.
+    fn request(&mut self, dirs: Vec<(u64, PathBuf)>) {
+        let keys: Vec<u64> = dirs.iter().map(|(k, _)| *k).collect();
+        if keys == self.sig {
+            return;
+        }
+        self.sig = keys;
+        let jobs: Vec<(u64, Job<Option<ColorImage>>)> = dirs
+            .into_iter()
+            .filter(|(k, _)| !self.done.contains_key(k))
+            .map(|(k, dir)| {
+                let cache = self.cache.clone();
+                let job: Job<Option<ColorImage>> = Box::new(move || {
+                    let img = scan::first_image(&dir, DIR_THUMB_SCAN_LIMIT)?;
+                    let ThumbOutcome::Ok(t) = cache.get(&img, Flavor::Normal) else {
+                        return None;
+                    };
+                    let t = image::RgbaImage::from_raw(t.width, t.height, t.pixels)?;
+                    let t = decode::fit_within(t, DIR_THUMB_PX, DIR_THUMB_PX).ok()?;
+                    let size = [t.width() as usize, t.height() as usize];
+                    Some(ColorImage::from_rgba_unmultiplied(size, t.as_raw()))
+                });
+                (k, job)
+            })
+            .collect();
+        self.pool.set_jobs(jobs);
+    }
+
+    fn clear(&mut self) {
+        self.done.clear();
+        self.sig.clear();
+    }
+}
+
+pub struct TreeOut {
+    /// A directory the user clicked on.
+    pub clicked: Option<PathBuf>,
+    /// Files dropped onto a directory.
+    pub dropped: Option<(PathBuf, Arc<DragFiles>)>,
+}
+
+struct Node {
+    name: String,
+    path: PathBuf,
+    children: Option<Vec<usize>>,
+    expanded: bool,
+    loading: bool,
+}
+
+pub struct DirTree {
+    nodes: Vec<Node>,
+    tx: Sender<(usize, Vec<(String, PathBuf)>)>,
+    rx: Receiver<(usize, Vec<(String, PathBuf)>)>,
+    /// Flattened visible rows: (node, depth). Rebuilt when `dirty`.
+    rows: Vec<(usize, usize)>,
+    dirty: bool,
+    /// Path we are expanding towards (set by `reveal`).
+    reveal: Option<PathBuf>,
+    selected: Option<PathBuf>,
+    scroll_to_selected: bool,
+    /// Directory just clicked in the tree: it is visible, so `reveal` must
+    /// not re-centre the view (rows would jump under the pointer).
+    clicked: Option<PathBuf>,
+    pub show_hidden: bool,
+    sort: Sort,
+    ctx: egui::Context,
+    thumbs: DirThumbs,
+}
+
+impl DirTree {
+    pub fn new(ctx: egui::Context, thumb_cache: Arc<ThumbCache>) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let root = Node {
+            name: "/".into(),
+            path: PathBuf::from("/"),
+            children: None,
+            expanded: false,
+            loading: false,
+        };
+        let mut t = DirTree {
+            nodes: vec![root],
+            tx,
+            rx,
+            rows: vec![],
+            dirty: true,
+            reveal: None,
+            selected: None,
+            scroll_to_selected: false,
+            clicked: None,
+            show_hidden: false,
+            sort: Sort::default(),
+            thumbs: DirThumbs::new(&ctx, thumb_cache),
+            ctx,
+        };
+        t.expand(0);
+        t
+    }
+
+    fn request_children(&mut self, id: usize, force: bool) {
+        let n = &mut self.nodes[id];
+        if (n.children.is_some() && !force) || n.loading {
+            return;
+        }
+        n.loading = true;
+        let (path, tx, ctx, hidden, sort) = (
+            n.path.clone(),
+            self.tx.clone(),
+            self.ctx.clone(),
+            self.show_hidden,
+            self.sort,
+        );
+        rayon::spawn(move || {
+            let _ = tx.send((id, scan::list_subdirs(&path, hidden, sort)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Re-list every loaded directory in a new order (expansion is kept).
+    pub fn set_sort(&mut self, sort: Sort) {
+        if sort == self.sort {
+            return;
+        }
+        self.sort = sort;
+        self.scroll_to_selected = true;
+        for id in 0..self.nodes.len() {
+            if self.nodes[id].children.is_some() {
+                self.request_children(id, true);
+            }
+        }
+    }
+
+    /// Re-list the children of `path` (e.g. after creating a folder in it).
+    pub fn refresh(&mut self, path: &Path) {
+        if let Some(id) = self
+            .nodes
+            .iter()
+            .position(|n| n.path == path && n.children.is_some())
+        {
+            self.request_children(id, true);
+        }
+    }
+
+    fn expand(&mut self, id: usize) {
+        self.nodes[id].expanded = true;
+        self.request_children(id, false);
+        self.dirty = true;
+    }
+
+    /// Select `path`, expand the tree down to it and expand it too.
+    pub fn reveal(&mut self, path: &Path) {
+        self.selected = Some(path.to_path_buf());
+        self.reveal = Some(path.to_path_buf());
+        self.scroll_to_selected = self.clicked.take().as_deref() != Some(path);
+        self.advance_reveal();
+    }
+
+    fn advance_reveal(&mut self) {
+        let Some(target) = self.reveal.clone() else {
+            return;
+        };
+        // Walk from root along loaded children as far as we can.
+        let mut id = 0;
+        loop {
+            if self.nodes[id].path == target {
+                self.reveal = None;
+                if !self.nodes[id].expanded {
+                    self.expand(id);
+                }
+                self.dirty = true;
+                return;
+            }
+            if !self.nodes[id].expanded {
+                self.expand(id);
+            }
+            let Some(children) = &self.nodes[id].children else {
+                return;
+            }; // wait for load
+            match children
+                .iter()
+                .find(|&&c| target.starts_with(&self.nodes[c].path))
+            {
+                Some(&c) => id = c,
+                None => {
+                    self.reveal = None; // target not in tree (e.g. hidden dir)
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn reload(&mut self) {
+        let root = Node {
+            name: "/".into(),
+            path: PathBuf::from("/"),
+            children: None,
+            expanded: false,
+            loading: false,
+        };
+        self.nodes = vec![root];
+        self.thumbs.clear();
+        // Results from old requests would refer to stale ids; swap channel.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        self.tx = tx;
+        self.rx = rx;
+        self.expand(0);
+        if let Some(s) = self.selected.clone() {
+            self.reveal(&s);
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok((id, kids)) = self.rx.try_recv() {
+            // On a re-list, reuse existing nodes (keeps their expansion state).
+            let old: HashMap<PathBuf, usize> = self.nodes[id]
+                .children
+                .iter()
+                .flatten()
+                .map(|&c| (self.nodes[c].path.clone(), c))
+                .collect();
+            let mut children = Vec::with_capacity(kids.len());
+            for (name, path) in kids {
+                match old.get(&path) {
+                    Some(&c) => children.push(c),
+                    None => {
+                        children.push(self.nodes.len());
+                        self.nodes.push(Node {
+                            name,
+                            path,
+                            children: None,
+                            expanded: false,
+                            loading: false,
+                        });
+                    }
+                }
+            }
+            let n = &mut self.nodes[id];
+            n.loading = false;
+            n.children = Some(children);
+            self.dirty = true;
+            self.advance_reveal();
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some((id, depth)) = stack.pop() {
+            self.rows.push((id, depth));
+            let n = &self.nodes[id];
+            if let Some(ch) = n.children.as_ref().filter(|_| n.expanded) {
+                for &c in ch.iter().rev() {
+                    stack.push((c, depth + 1));
+                }
+            }
+        }
+        self.dirty = false;
+    }
+
+    /// Whether the folder's thumbnail is loaded (tests).
+    #[cfg(test)]
+    pub fn has_thumb(&self, dir: &Path) -> bool {
+        self.thumbs.get(path_key(dir)).is_some()
+    }
+
+    /// Draw the tree.
+    pub fn ui(&mut self, ui: &mut Ui) -> TreeOut {
+        self.poll();
+        self.thumbs.poll(ui.ctx());
+        if self.dirty {
+            self.rebuild_rows();
+        }
+        let mut want_thumbs = Vec::new();
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        let mut clicked = None;
+        let mut dropped = None;
+        let mut toggle = None;
+        let mut expand = None;
+        let mut sa = egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .id_salt("dirtree");
+        if self.scroll_to_selected && self.reveal.is_none() && !self.nodes.iter().any(|n| n.loading)
+        {
+            let row = self.selected.as_ref().and_then(|sel| {
+                self.rows
+                    .iter()
+                    .position(|&(id, _)| &self.nodes[id].path == sel)
+            });
+            if let Some(r) = row {
+                let spacing = ui.spacing().item_spacing.y;
+                let y = r as f32 * (row_h + spacing) - ui.available_height() / 2.0;
+                sa = sa.vertical_scroll_offset(y.max(0.0));
+            }
+            self.scroll_to_selected = false;
+        }
+        sa.show_rows(ui, row_h, self.rows.len(), |ui, range| {
+            for &(id, depth) in &self.rows[range] {
+                let n = &self.nodes[id];
+                let is_sel = self.selected.as_deref() == Some(n.path.as_path());
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width().max(200.0 + depth as f32 * 14.0), row_h),
+                    Sense::click(),
+                );
+                let painter = ui.painter();
+                let vis = ui.visuals();
+                if resp.dnd_hover_payload::<DragFiles>().is_some() {
+                    painter.rect_filled(rect, 2.0, vis.widgets.active.bg_fill);
+                    painter.rect_stroke(rect, 2.0, vis.selection.stroke, egui::StrokeKind::Inside);
+                } else if is_sel {
+                    painter.rect_filled(rect, 2.0, vis.selection.bg_fill);
+                } else if resp.hovered() {
+                    painter.rect_filled(rect, 2.0, vis.widgets.hovered.bg_fill);
+                }
+                let x0 = rect.left() + 4.0 + depth as f32 * 14.0;
+                let arrow_rect =
+                    egui::Rect::from_min_size(egui::pos2(x0, rect.top()), Vec2::new(14.0, row_h));
+                let has_kids = n.children.as_ref().is_none_or(|c| !c.is_empty());
+                if has_kids {
+                    let c = arrow_rect.center();
+                    let col = if n.loading {
+                        vis.weak_text_color()
+                    } else {
+                        vis.text_color()
+                    };
+                    let pts = if n.expanded {
+                        vec![
+                            c + Vec2::new(-4.0, -2.0),
+                            c + Vec2::new(4.0, -2.0),
+                            c + Vec2::new(0.0, 3.0),
+                        ]
+                    } else {
+                        vec![
+                            c + Vec2::new(-2.0, -4.0),
+                            c + Vec2::new(3.0, 0.0),
+                            c + Vec2::new(-2.0, 4.0),
+                        ]
+                    };
+                    painter.add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
+                }
+                let color = if is_sel {
+                    vis.selection.stroke.color
+                } else {
+                    vis.text_color()
+                };
+                // Tiny folder thumbnail before the name, centred in a fixed
+                // slot so names stay aligned (row height unchanged).
+                let thumb_h = row_h - 4.0;
+                let slot_w = (1.5 * thumb_h).round();
+                let key = path_key(&n.path);
+                if let Some(tex) = self.thumbs.get(key) {
+                    let s = tex.size_vec2();
+                    let size = s * (thumb_h / s.y).min(slot_w / s.x);
+                    let slot = egui::Rect::from_min_size(
+                        egui::pos2(x0 + 16.0, rect.top()),
+                        Vec2::new(slot_w, row_h),
+                    );
+                    let r = egui::Rect::from_center_size(slot.center(), size);
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    painter.image(tex.id(), r, uv, egui::Color32::WHITE);
+                }
+                painter.text(
+                    egui::pos2(x0 + 16.0 + slot_w + 4.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &n.name,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    color,
+                );
+                want_thumbs.push((key, n.path.clone()));
+                if let Some(p) = resp.dnd_release_payload::<DragFiles>() {
+                    dropped = Some((n.path.clone(), p));
+                }
+                if resp.clicked() {
+                    let on_arrow = resp
+                        .interact_pointer_pos()
+                        .is_some_and(|p| arrow_rect.contains(p));
+                    if on_arrow {
+                        // The arrow toggles; the name selects and expands.
+                        toggle = Some(id);
+                    } else {
+                        clicked = Some(n.path.clone());
+                        expand = Some(id);
+                    }
+                }
+            }
+        });
+        self.thumbs.request(want_thumbs);
+        if let Some(id) = toggle {
+            if self.nodes[id].expanded {
+                self.nodes[id].expanded = false;
+                self.dirty = true;
+            } else {
+                self.expand(id);
+            }
+        }
+        if let Some(id) = expand.filter(|&id| !self.nodes[id].expanded) {
+            self.expand(id);
+        }
+        if let Some(p) = &clicked {
+            self.selected = Some(p.clone());
+            self.clicked = Some(p.clone());
+        }
+        TreeOut { clicked, dropped }
+    }
+}

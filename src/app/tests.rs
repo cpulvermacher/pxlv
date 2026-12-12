@@ -1,0 +1,571 @@
+//! UI tests: the whole app driven through egui_kittest (key presses, clicks)
+//! without a window or GPU. Scans, decoding and file operations run on their
+//! real background threads; `wait` steps frames until they are done.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use egui::{Key, Modifiers};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+use super::*;
+
+/// A fresh directory with five small JPEGs (a..e), a PNG-less subfolder with
+/// one more image, and a separate thumbnail cache.
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("pxlv-ui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("img/sub")).unwrap();
+        for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            write_jpeg(
+                &root.join(format!("img/{name}.jpg")),
+                40 + 10 * i as u32,
+                30,
+            );
+        }
+        write_jpeg(&root.join("img/sub/f.jpg"), 20, 20);
+        Fixture { root }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.root.join("img")
+    }
+
+    fn harness(&self, start: PathBuf, settings: Settings) -> Harness<'static, App> {
+        self.harness_sized(start, settings, egui::vec2(1200.0, 800.0))
+    }
+
+    fn harness_sized(
+        &self,
+        start: PathBuf,
+        settings: Settings,
+        size: egui::Vec2,
+    ) -> Harness<'static, App> {
+        let ctx = egui::Context::default();
+        let cache = ThumbCache::with_base(self.root.join("thumbs"));
+        let app = App::build(ctx, settings, 8192, cache, start);
+        let mut h = Harness::builder()
+            .with_size(size)
+            // The app relies on system fonts for a few symbols (▾).
+            .allow_missing_glyphs()
+            .build_ui_state(|ui, app: &mut App| app.frame_ui(ui), app);
+        wait(&mut h, "initial scan", |a| a.scan.is_none());
+        h
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn write_jpeg(path: &Path, w: u32, h: u32) {
+    let img =
+        image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, 128]));
+    img.save(path).unwrap();
+}
+
+/// Step frames until `cond` holds (background work finishes asynchronously).
+fn wait(h: &mut Harness<'_, App>, what: &str, cond: impl Fn(&App) -> bool) {
+    let t = Instant::now();
+    loop {
+        h.step();
+        if cond(h.state()) {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn press(h: &mut Harness<'_, App>, key: Key) {
+    h.key_press(key);
+    h.step();
+}
+
+fn press_mod(h: &mut Harness<'_, App>, m: Modifiers, key: Key) {
+    h.key_press_modifiers(m, key);
+    h.step();
+}
+
+fn type_text(h: &mut Harness<'_, App>, text: &str) {
+    h.event(egui::Event::Text(text.to_owned()));
+}
+
+fn names(a: &App) -> Vec<String> {
+    (0..a.listing.len())
+        .map(|i| a.listing.name(i).to_string())
+        .collect()
+}
+
+fn selected_name(a: &App) -> String {
+    a.listing.name(a.selected).to_string()
+}
+
+#[test]
+fn opens_directory_and_moves_cursor() {
+    let f = Fixture::new("nav");
+    let mut h = f.harness(f.dir(), Settings::default());
+    assert_eq!(
+        names(h.state()),
+        ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+    );
+    assert_eq!(h.state().selected, 0);
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(h.state().selected, 1);
+    press(&mut h, Key::Space);
+    assert_eq!(h.state().selected, 2);
+    press(&mut h, Key::F1);
+    assert_eq!(h.state().selected, 1);
+    press(&mut h, Key::F2);
+    assert_eq!(h.state().selected, 2);
+    press(&mut h, Key::F1);
+    assert_eq!(h.state().selected, 1);
+    press(&mut h, Key::End);
+    assert_eq!(h.state().selected, 4);
+    press(&mut h, Key::ArrowRight); // stays at the end
+    assert_eq!(h.state().selected, 4);
+    press(&mut h, Key::Home);
+    assert_eq!(h.state().selected, 0);
+}
+
+#[test]
+fn opening_a_file_selects_it() {
+    let f = Fixture::new("file");
+    let h = f.harness(f.dir().join("d.jpg"), Settings::default());
+    assert_eq!(selected_name(h.state()), "d.jpg");
+}
+
+#[test]
+fn neighbours_are_preloaded() {
+    let f = Fixture::new("prefetch");
+    let mut h = f.harness(f.dir().join("c.jpg"), Settings::default());
+    // Current, next, previous and the one after next.
+    let ready = |a: &App, name: &str| {
+        let i = (0..a.listing.len())
+            .find(|&i| a.listing.name(i) == name)
+            .unwrap();
+        matches!(
+            a.full.peek(key_for(&a.listing, i)),
+            Some(FullEntry::Ready(_))
+        )
+    };
+    wait(&mut h, "preloaded images", |a| {
+        ["b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+            .iter()
+            .all(|n| ready(a, n))
+    });
+    assert!(!ready(h.state(), "a.jpg"));
+    // Thumbnails were generated and stored in the (test) cache.
+    wait(&mut h, "thumbnails", |a| {
+        (0..a.listing.len()).all(|i| a.thumbs.peek(key_for(&a.listing, i)).is_some())
+    });
+}
+
+#[test]
+fn selection_keys() {
+    let f = Fixture::new("marks");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press_mod(&mut h, Modifiers::COMMAND, Key::A);
+    assert_eq!(h.state().marks.len(), 5);
+    press(&mut h, Key::Escape);
+    assert!(h.state().marks.is_empty());
+    press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+    press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+    let m: Vec<usize> = h.state().marks.iter().collect();
+    assert_eq!(m, [0, 1, 2]);
+    assert_eq!(h.state().selected, 2);
+    // Plain movement clears the selection.
+    press(&mut h, Key::ArrowLeft);
+    assert!(h.state().marks.is_empty());
+    // Ctrl+arrow moves without selecting, Ctrl+Space toggles.
+    press_mod(&mut h, Modifiers::COMMAND, Key::ArrowRight);
+    press_mod(&mut h, Modifiers::COMMAND, Key::Space);
+    let m: Vec<usize> = h.state().marks.iter().collect();
+    assert_eq!(m, [2]);
+}
+
+#[test]
+fn view_and_listing_toggles() {
+    let f = Fixture::new("toggles");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press(&mut h, Key::S);
+    assert!(h.state().viewer.mode == Mode::Stream);
+    press(&mut h, Key::S);
+    assert!(h.state().viewer.mode == Mode::Single);
+    press(&mut h, Key::W);
+    assert!(h.state().viewer.fit_width);
+    press(&mut h, Key::D);
+    assert!(h.state().sort.key == SortKey::Date);
+    wait(&mut h, "date sort scan", |a| a.scan.is_none());
+    press(&mut h, Key::D);
+    assert!(h.state().sort.key == SortKey::Name);
+    // Recursive: the subfolder's image joins the listing.
+    press(&mut h, Key::R);
+    wait(&mut h, "recursive scan", |a| a.scan.is_none());
+    assert_eq!(h.state().listing.len(), 6);
+    assert!(names(h.state()).contains(&"f.jpg".to_string()));
+    // Settings carry these over to the next run.
+    let s = h.state().settings();
+    assert!(s.recursive && s.fit_width && !s.sort_by_date);
+}
+
+#[test]
+fn help_dialog_blocks_app_keys() {
+    let f = Fixture::new("help");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press(&mut h, Key::Questionmark);
+    assert!(matches!(h.state().dialog, Dialog::Help));
+    h.get_by_label("Close"); // the dialog is shown
+    press(&mut h, Key::ArrowRight); // ignored while the dialog is open
+    assert_eq!(h.state().selected, 0);
+    press(&mut h, Key::Escape);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(h.state().selected, 1);
+}
+
+#[test]
+fn rename_one_file() {
+    let f = Fixture::new("rename");
+    let mut h = f.harness(f.dir().join("b.jpg"), Settings::default());
+    press_mod(&mut h, Modifiers::COMMAND, Key::R);
+    assert!(matches!(h.state().dialog, Dialog::Rename { .. }));
+    h.step(); // the name field takes focus with the stem selected
+    type_text(&mut h, "renamed"); // replaces the selected stem
+    h.step();
+    press(&mut h, Key::Enter);
+    wait(&mut h, "rename and rescan", |a| {
+        a.op.is_none()
+            && a.scan.is_none()
+            && a.listing.len() == 5
+            && selected_name(a) == "renamed.jpg"
+    });
+    assert!(f.dir().join("renamed.jpg").is_file());
+    assert!(!f.dir().join("b.jpg").exists());
+}
+
+#[test]
+fn rename_with_template() {
+    let f = Fixture::new("rename-tpl");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+    press_mod(&mut h, Modifiers::COMMAND, Key::R);
+    h.step();
+    // Template preselected up to {ext}: replace it.
+    type_text(&mut h, "x_{name}");
+    h.step();
+    press(&mut h, Key::Enter);
+    wait(&mut h, "rename", |a| {
+        a.op.is_none() && a.scan.is_none() && names(a).contains(&"x_a.jpg".into())
+    });
+    assert_eq!(
+        names(h.state()),
+        ["c.jpg", "d.jpg", "e.jpg", "x_a.jpg", "x_b.jpg"]
+    );
+    // The renamed files stay selected.
+    let marked: Vec<String> = h
+        .state()
+        .marks
+        .iter()
+        .map(|i| h.state().listing.name(i).to_string())
+        .collect();
+    assert_eq!(marked, ["x_a.jpg", "x_b.jpg"]);
+}
+
+#[test]
+fn delete_permanently_after_confirming() {
+    let f = Fixture::new("delete");
+    let mut h = f.harness(f.dir().join("c.jpg"), Settings::default());
+    press_mod(&mut h, Modifiers::SHIFT, Key::Delete);
+    assert!(matches!(h.state().dialog, Dialog::ConfirmDelete { .. }));
+    // Cancel keeps the file.
+    h.get_by_label("Cancel").click();
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(f.dir().join("c.jpg").exists());
+
+    press_mod(&mut h, Modifiers::SHIFT, Key::Delete);
+    h.get_by_label("Delete").click();
+    wait(&mut h, "delete", |a| a.op.is_none() && a.listing.len() == 4);
+    assert!(!f.dir().join("c.jpg").exists());
+    assert_eq!(names(h.state()), ["a.jpg", "b.jpg", "d.jpg", "e.jpg"]);
+    // The cursor stays at the same position, now on the next file.
+    assert_eq!(selected_name(h.state()), "d.jpg");
+}
+
+#[test]
+fn move_into_new_folder() {
+    let f = Fixture::new("move");
+    let mut h = f.harness(f.dir().join("a.jpg"), Settings::default());
+    let target = f.root.join("moved");
+    press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+    press(&mut h, Key::M); // plain M does nothing
+    assert!(matches!(h.state().dialog, Dialog::None));
+    press_mod(&mut h, Modifiers::COMMAND, Key::M);
+    assert!(matches!(h.state().dialog, Dialog::Move { .. }));
+    h.step(); // the folder field takes focus
+    press_mod(&mut h, Modifiers::COMMAND, Key::A);
+    type_text(&mut h, &target.display().to_string());
+    h.step();
+    h.step(); // the button label follows the text one frame later
+    h.get_by_label("Create folder and move");
+    press(&mut h, Key::Enter);
+    wait(&mut h, "move", |a| a.op.is_none() && a.listing.len() == 3);
+    assert!(target.join("a.jpg").is_file() && target.join("b.jpg").is_file());
+    assert!(!f.dir().join("a.jpg").exists());
+    assert_eq!(h.state().recent_targets.first(), Some(&target));
+}
+
+#[test]
+fn preview_setting_is_restored() {
+    let f = Fixture::new("preview");
+    let settings = Settings {
+        preview: true,
+        stream: true,
+        ..Settings::default()
+    };
+    let h = f.harness(f.dir(), settings);
+    assert!(h.state().viewer.preview);
+    assert!(h.state().viewer.mode == Mode::Stream);
+    assert!(h.state().settings().preview);
+}
+
+#[test]
+fn undo_move() {
+    let f = Fixture::new("undo-move");
+    let mut h = f.harness(f.dir().join("b.jpg"), Settings::default());
+    press_mod(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(
+        h.state().message.as_ref().map(|m| m.text.as_str()),
+        Some("Nothing to undo")
+    );
+    let target = f.root.join("out");
+    std::fs::create_dir(&target).unwrap();
+    press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight); // b, c
+    let (items, id) = (h.state().targets(), h.state().listing.id);
+    h.state_mut()
+        .start_op(OpKind::Move(target.clone()), items, id);
+    wait(&mut h, "move", |a| a.op.is_none() && a.listing.len() == 3);
+    assert!(target.join("b.jpg").exists() && target.join("c.jpg").exists());
+
+    press_mod(&mut h, Modifiers::COMMAND, Key::Z);
+    wait(&mut h, "undo", |a| {
+        a.op.is_none() && a.scan.is_none() && a.listing.len() == 5
+    });
+    assert!(f.dir().join("b.jpg").exists() && f.dir().join("c.jpg").exists());
+    assert!(!target.join("b.jpg").exists());
+    // The restored files are selected again.
+    assert_eq!(selected_name(h.state()), "b.jpg");
+    assert_eq!(h.state().marks.iter().collect::<Vec<_>>(), [1, 2]);
+    // Only one level: a second Ctrl+Z has nothing left.
+    press_mod(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(
+        h.state().message.as_ref().map(|m| m.text.as_str()),
+        Some("Nothing to undo")
+    );
+}
+
+#[test]
+fn undo_rename_with_swapped_names() {
+    let f = Fixture::new("undo-rename");
+    let mut h = f.harness(f.dir(), Settings::default());
+    // a.jpg <-> b.jpg, plus c.jpg -> z.jpg.
+    let d = f.dir();
+    let items = vec![
+        (0, d.join("a.jpg")),
+        (1, d.join("b.jpg")),
+        (2, d.join("c.jpg")),
+    ];
+    let targets = Arc::new(vec![d.join("b.jpg"), d.join("a.jpg"), d.join("z.jpg")]);
+    let size = |n: &str| std::fs::metadata(d.join(n)).unwrap().len();
+    let (sa, sb) = (size("a.jpg"), size("b.jpg"));
+    let id = h.state().listing.id;
+    h.state_mut().start_op(OpKind::Rename(targets), items, id);
+    wait(&mut h, "rename", |a| {
+        a.op.is_none() && a.scan.is_none() && names(a).contains(&"z.jpg".into())
+    });
+    assert_eq!((size("a.jpg"), size("b.jpg")), (sb, sa));
+
+    press_mod(&mut h, Modifiers::COMMAND, Key::Z);
+    wait(&mut h, "undo", |a| {
+        a.op.is_none() && a.scan.is_none() && names(a).contains(&"c.jpg".into())
+    });
+    assert_eq!((size("a.jpg"), size("b.jpg")), (sa, sb));
+    assert_eq!(
+        names(h.state()),
+        ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+    );
+}
+
+#[test]
+fn permanent_delete_clears_undo() {
+    let f = Fixture::new("undo-delete");
+    let mut h = f.harness(f.dir(), Settings::default());
+    let d = f.dir();
+    let id = h.state().listing.id;
+    h.state_mut().start_op(
+        OpKind::Rename(Arc::new(vec![d.join("x.jpg")])),
+        vec![(0, d.join("a.jpg"))],
+        id,
+    );
+    wait(&mut h, "rename", |a| a.op.is_none() && a.scan.is_none());
+    assert!(h.state().undo.is_some());
+    let id = h.state().listing.id;
+    h.state_mut()
+        .start_op(OpKind::Delete, vec![(0, d.join("b.jpg"))], id);
+    wait(&mut h, "delete", |a| a.op.is_none());
+    assert!(h.state().undo.is_none());
+}
+
+#[test]
+fn help_dialog_has_its_final_size_at_once() {
+    // It used to grow a few points per frame (auto-shrinking scroll area),
+    // so it took a long time to open.
+    let f = Fixture::new("help-size");
+    for size in [egui::vec2(1200.0, 600.0), egui::vec2(1200.0, 2000.0)] {
+        let mut h = f.harness_sized(f.dir(), Settings::default(), size);
+        press(&mut h, Key::Questionmark);
+        let close = |h: &Harness<'_, App>| h.get_by_label("Close").rect();
+        let first = close(&h);
+        for _ in 0..5 {
+            h.step();
+        }
+        assert_eq!(close(&h), first, "window {size:?}");
+        assert!(first.max.y <= size.y, "Close button off screen in {size:?}");
+    }
+}
+
+#[test]
+fn settings_dialog() {
+    let f = Fixture::new("settings");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
+    assert!(matches!(h.state().dialog, Dialog::Settings));
+    // Off by default.
+    assert!(!h.state().viewer.preview);
+    h.get_by_label("Show the thumbnail while an image loads")
+        .click();
+    h.step();
+    assert!(h.state().viewer.preview);
+    assert!(h.state().settings().preview);
+    // App keys are ignored while it is open.
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(h.state().selected, 0);
+    press(&mut h, Key::Escape);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    // The shortcut toggles it.
+    press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
+    assert!(matches!(h.state().dialog, Dialog::Settings));
+    h.get_by_label("Thumbnail size");
+    press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+#[test]
+fn copy_into_new_folder() {
+    let f = Fixture::new("copy");
+    let mut h = f.harness(f.dir().join("a.jpg"), Settings::default());
+    let target = f.root.join("copies");
+    press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight); // a, b
+    // In the real app Ctrl+C arrives as a clipboard Copy event, not a key.
+    h.event(egui::Event::Copy);
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::Move { copy: true, .. }));
+    h.step(); // the dialog is drawn; the folder field takes focus
+    h.get_by_label("Copy 2 files");
+    press_mod(&mut h, Modifiers::COMMAND, Key::A);
+    type_text(&mut h, &target.display().to_string());
+    h.step();
+    h.step();
+    h.get_by_label("Create folder and copy");
+    press(&mut h, Key::Enter);
+    wait(&mut h, "copy", |a| a.op.is_none() && a.undo.is_some());
+    assert!(target.join("a.jpg").is_file() && target.join("b.jpg").is_file());
+    // The originals stay, and so does the selection.
+    assert_eq!(h.state().listing.len(), 5);
+    assert!(f.dir().join("a.jpg").exists());
+    assert_eq!(h.state().marks.iter().collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(h.state().recent_targets.first(), Some(&target));
+    assert_eq!(
+        h.state().message.as_ref().map(|m| m.text.as_str()),
+        Some("Copied 2 files to copies")
+    );
+}
+
+#[test]
+fn copy_never_overwrites() {
+    let f = Fixture::new("copy-exists");
+    let mut h = f.harness(f.dir().join("a.jpg"), Settings::default());
+    let target = f.root.join("t");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("a.jpg"), b"keep").unwrap();
+    press_mod(&mut h, Modifiers::COMMAND, Key::C);
+    assert!(matches!(h.state().dialog, Dialog::Move { copy: true, .. }));
+    let (items, id) = (h.state().targets(), h.state().listing.id);
+    h.state_mut().dialog = Dialog::None;
+    h.state_mut()
+        .start_op(OpKind::Copy(target.clone()), items, id);
+    wait(&mut h, "copy", |a| a.op.is_none());
+    assert_eq!(std::fs::read(target.join("a.jpg")).unwrap(), b"keep");
+    let m = h.state().message.as_ref().unwrap();
+    assert!(m.error && m.text.contains("already exists"), "{}", m.text);
+}
+
+#[test]
+fn tree_shows_folder_thumbnails() {
+    let f = Fixture::new("dirthumbs");
+    let mut h = f.harness(f.dir(), Settings::default());
+    // The opened folder is revealed (visible) in the tree; its thumbnail
+    // comes from an image directly inside it.
+    let dir = f.dir();
+    wait(&mut h, "folder thumbnail", |a| a.tree.has_thumb(&dir));
+    // Generated into the (test) thumbnail cache, not the real one.
+    assert!(f.root.join("thumbs/normal").is_dir());
+}
+
+#[test]
+fn status_bar_sizes() {
+    let f = Fixture::new("sizes");
+    let mut h = f.harness(f.dir().join("b.jpg"), Settings::default());
+    let size = |n: &str| std::fs::metadata(f.dir().join(n)).unwrap().len();
+    let all: u64 = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+        .iter()
+        .map(|n| size(n))
+        .sum();
+    wait(&mut h, "size count", |a| a.sizes.is_some());
+    assert_eq!(h.state().sizes.as_ref().unwrap().total, all);
+    h.step();
+    // "2 / 5 (… KiB total)" and the current file's size.
+    let fmt = crate::sizes::fmt_size;
+    h.get_by_label(&format!("2 / 5 ({} total)", fmt(all)));
+    h.get_by_label(&fmt(size("b.jpg")));
+
+    // After a delete the total is adjusted, not counted again.
+    let id = h.state().listing.id;
+    let b = size("b.jpg");
+    h.state_mut()
+        .start_op(OpKind::Delete, vec![(1, f.dir().join("b.jpg"))], id);
+    wait(&mut h, "delete", |a| a.op.is_none());
+    assert!(h.state().size_job.is_none());
+    let s = h.state().sizes.as_ref().unwrap();
+    assert_eq!((s.listing_id, s.total), (h.state().listing.id, all - b));
+
+    // Recursive: the subfolder's image counts too.
+    press(&mut h, Key::R);
+    wait(&mut h, "recursive count", |a| {
+        a.scan.is_none() && a.sizes.is_some()
+    });
+    let f_jpg = std::fs::metadata(f.dir().join("sub/f.jpg")).unwrap().len();
+    assert_eq!(h.state().sizes.as_ref().unwrap().total, all - b + f_jpg);
+}

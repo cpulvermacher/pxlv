@@ -1,0 +1,380 @@
+//! Image decoding: full-size (for the viewer) and reduced-size (for
+//! thumbnails). JPEG goes through libjpeg-turbo so that thumbnails can use
+//! DCT-domain scaling (decoding at 1/2, 1/4 or 1/8 size is several times
+//! faster than a full decode). Everything else goes through the `image` crate
+//! (WebP via image-webp, AVIF via dav1d, PNG, GIF, BMP, TIFF).
+
+use std::io::Cursor;
+use std::path::Path;
+use std::time::Duration;
+
+use fast_image_resize as fr;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// A decoded RGBA8 image.
+pub struct Rgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl Rgba {
+    fn from_image(img: RgbaImage) -> Self {
+        let (width, height) = img.dimensions();
+        Rgba {
+            width,
+            height,
+            pixels: img.into_raw(),
+        }
+    }
+}
+
+/// Result of a full decode.
+pub struct Decoded {
+    pub image: Rgba,
+    /// Original image dimensions (after orientation), before any downscaling.
+    pub orig_width: u32,
+    pub orig_height: u32,
+    /// Animated GIF: all frames (composited, scaled like `image`) with their
+    /// display durations; empty for still images.
+    pub frames: Vec<(Rgba, Duration)>,
+}
+
+/// Memory cap for the decoded frames of one animation; longer animations are
+/// cut short.
+const ANIM_MAX_BYTES: usize = 256 << 20;
+
+fn is_gif(data: &[u8]) -> bool {
+    data.starts_with(b"GIF8")
+}
+
+/// All frames of an animated GIF (none if it has only one), each scaled to
+/// fit `max_dim`. Stops at `ANIM_MAX_BYTES`.
+fn decode_gif_frames(data: &[u8], max_dim: u32) -> Result<Vec<(Rgba, Duration)>> {
+    use image::AnimationDecoder;
+    let decoder =
+        image::codecs::gif::GifDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if (w as usize).saturating_mul(h as usize) > MAX_PIXELS {
+        return Err(format!("image too large ({w} x {h})"));
+    }
+    let mut frames = Vec::new();
+    let mut bytes = 0;
+    for frame in decoder.into_frames() {
+        let frame = frame.map_err(|e| e.to_string())?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = num as u64 / den.max(1) as u64;
+        // Like browsers: tiny delays mean "as fast as allowed" = 100 ms.
+        let delay = Duration::from_millis(if ms < 20 { 100 } else { ms });
+        let img = fit_within(frame.into_buffer(), max_dim, max_dim)?;
+        bytes += img.as_raw().len();
+        if bytes > ANIM_MAX_BYTES && !frames.is_empty() {
+            break;
+        }
+        frames.push((Rgba::from_image(img), delay));
+    }
+    if frames.len() < 2 {
+        frames.clear();
+    }
+    Ok(frames)
+}
+
+fn is_jpeg(data: &[u8]) -> bool {
+    data.len() > 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+}
+
+/// Find the EXIF orientation in a JPEG's APP1 segment.
+fn jpeg_orientation(data: &[u8]) -> Orientation {
+    let mut i = 2;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            break;
+        }
+        let marker = data[i + 1];
+        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            i += 2;
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            break; // start of scan: no more metadata
+        }
+        let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+        let seg = data.get(i + 4..i + 2 + len);
+        if let Some(seg) = seg.filter(|s| marker == 0xE1 && s.starts_with(b"Exif\0\0")) {
+            return Orientation::from_exif_chunk(&seg[6..]).unwrap_or(Orientation::NoTransforms);
+        }
+        i += 2 + len;
+    }
+    Orientation::NoTransforms
+}
+
+/// Largest decoded image we allocate, in pixels (512 MiB of RGBA, the same as
+/// the `image` crate's default allocation limit). Image headers are untrusted:
+/// a tiny file can claim to be 65535 x 65535.
+const MAX_PIXELS: usize = 128 << 20;
+
+/// Progressive JPEGs with more scans than this are rejected (a CPU-exhaustion
+/// vector; libjpeg-turbo's own tools use the same limit).
+const JPEG_SCAN_LIMIT: u32 = 500;
+
+/// DCT scale for decoding a `w` x `h` JPEG: the smallest of 1/8, 1/4, 1/2, 1
+/// whose long side is still at least `min_long` (1 if `min_long` is 0), made
+/// smaller as needed to stay within `MAX_PIXELS`. `None` if even 1/8 is too big.
+fn jpeg_scale(w: usize, h: usize, min_long: usize) -> Option<turbojpeg::ScalingFactor> {
+    let factors = [1, 2, 4, 8].map(|denom| turbojpeg::ScalingFactor::new(1, denom));
+    let mut idx = 0;
+    if min_long > 0 {
+        idx = (0..factors.len())
+            .rev()
+            .find(|&i| factors[i].scale(w.max(h)) >= min_long)
+            .unwrap_or(0);
+    }
+    factors[idx..]
+        .iter()
+        .copied()
+        .find(|f| f.scale(w).saturating_mul(f.scale(h)) <= MAX_PIXELS)
+}
+
+/// Decode a JPEG with turbojpeg, choosing the smallest DCT scale whose output
+/// long side is still at least `min_long` (pass 0 for full size). Images
+/// over `MAX_PIXELS` are decoded at a smaller DCT scale. Returns the image
+/// and the JPEG's unscaled dimensions.
+fn decode_jpeg_scaled(data: &[u8], min_long: usize) -> Result<(RgbaImage, (u32, u32))> {
+    let mut d = turbojpeg::Decompressor::new().map_err(|e| e.to_string())?;
+    d.set_scan_limit(JPEG_SCAN_LIMIT)
+        .map_err(|e| e.to_string())?;
+    let header = d.read_header(data).map_err(|e| e.to_string())?;
+    let factor = jpeg_scale(header.width, header.height, min_long)
+        .ok_or_else(|| format!("image too large ({} x {})", header.width, header.height))?;
+    d.set_scaling_factor(factor).map_err(|e| e.to_string())?;
+    let scaled = header.scaled(factor);
+    let mut img = turbojpeg::Image {
+        pixels: vec![0u8; scaled.width * scaled.height * 4],
+        width: scaled.width,
+        pitch: scaled.width * 4,
+        height: scaled.height,
+        format: turbojpeg::PixelFormat::RGBA,
+    };
+    d.decompress(data, img.as_deref_mut())
+        .map_err(|e| e.to_string())?;
+    let img = RgbaImage::from_raw(scaled.width as u32, scaled.height as u32, img.pixels)
+        .ok_or_else(|| "bad jpeg buffer".to_string())?;
+    Ok((img, (header.width as u32, header.height as u32)))
+}
+
+fn decode_generic(data: &[u8]) -> Result<(RgbaImage, Orientation)> {
+    let reader = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    // The decoder's own allocation limit doesn't cover the RGBA8 conversion
+    // and orientation copies below, so bound the pixel count up front.
+    let (w, h) = decoder.dimensions();
+    if (w as usize).saturating_mul(h as usize) > MAX_PIXELS {
+        return Err(format!("image too large ({w} x {h})"));
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    Ok((img.into_rgba8(), orientation))
+}
+
+/// Decode with orientation applied. `min_long` is a hint for formats that
+/// support cheap reduced-size decoding (0 = full size). Also returns the
+/// original dimensions (after orientation), which can be larger than the
+/// image if it was decoded at a reduced scale.
+fn decode_oriented(data: &[u8], min_long: u32) -> Result<(RgbaImage, (u32, u32))> {
+    let (img, orig, orientation) = if is_jpeg(data) {
+        let o = jpeg_orientation(data);
+        match decode_jpeg_scaled(data, min_long as usize) {
+            Ok((img, orig)) => (img, orig, o),
+            // Fall back to the pure-Rust decoder for odd JPEGs (e.g. CMYK quirks).
+            Err(_) => {
+                let (img, o) = decode_generic(data)?;
+                let orig = img.dimensions();
+                (img, orig, o)
+            }
+        }
+    } else {
+        let (img, o) = decode_generic(data)?;
+        let orig = img.dimensions();
+        (img, orig, o)
+    };
+    if orientation == Orientation::NoTransforms {
+        return Ok((img, orig));
+    }
+    let before = img.dimensions();
+    let mut dynimg = DynamicImage::ImageRgba8(img);
+    dynimg.apply_orientation(orientation);
+    let img = dynimg.into_rgba8();
+    let orig = if img.dimensions() != before {
+        (orig.1, orig.0) // rotated by 90 degrees
+    } else {
+        orig
+    };
+    Ok((img, orig))
+}
+
+/// Scale `img` so that it fits in `max_w` x `max_h`, keeping aspect ratio.
+/// Never upscales.
+pub fn fit_within(img: RgbaImage, max_w: u32, max_h: u32) -> Result<RgbaImage> {
+    let (w, h) = img.dimensions();
+    if w <= max_w && h <= max_h {
+        return Ok(img);
+    }
+    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+    let src = fr::images::Image::from_vec_u8(w, h, img.into_raw(), fr::PixelType::U8x4)
+        .map_err(|e| e.to_string())?;
+    let mut dst = fr::images::Image::new(nw, nh, fr::PixelType::U8x4);
+    let mut resizer = fr::Resizer::new();
+    let opts =
+        fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3));
+    resizer
+        .resize(&src, &mut dst, &opts)
+        .map_err(|e| e.to_string())?;
+    RgbaImage::from_raw(nw, nh, dst.into_vec()).ok_or_else(|| "resize failed".to_string())
+}
+
+/// Decode an image to fit within `size` x `size` (for thumbnails).
+pub fn decode_thumbnail(data: &[u8], size: u32) -> Result<Rgba> {
+    // JPEG: decode at the smallest DCT scale whose long side is still >= size,
+    // then let fit_within do a high-quality final resize.
+    let (img, _) = decode_oriented(data, size)?;
+    Ok(Rgba::from_image(fit_within(img, size, size)?))
+}
+
+/// Decode an image at full resolution (bounded by `max_dim`, typically the GPU
+/// texture limit, and by `MAX_PIXELS`).
+pub fn decode_full(data: &[u8], max_dim: u32) -> Result<Decoded> {
+    let (img, (ow, oh)) = decode_oriented(data, 0)?;
+    let img = fit_within(img, max_dim, max_dim)?;
+    // A broken animation still shows its first frame.
+    let frames = if is_gif(data) {
+        decode_gif_frames(data, max_dim).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    Ok(Decoded {
+        image: Rgba::from_image(img),
+        orig_width: ow,
+        orig_height: oh,
+        frames,
+    })
+}
+
+pub fn read_file(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(img: &RgbaImage, fmt: image::ImageFormat) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        match fmt {
+            image::ImageFormat::Jpeg => DynamicImage::ImageRgba8(img.clone())
+                .into_rgb8()
+                .write_to(&mut out, fmt)
+                .unwrap(),
+            _ => img.write_to(&mut out, fmt).unwrap(),
+        }
+        out.into_inner()
+    }
+
+    #[test]
+    fn jpeg_scale_respects_pixel_budget() {
+        let denom = |w, h, min| jpeg_scale(w, h, min).map(|f| f.denom());
+        assert_eq!(denom(4000, 3000, 0), Some(1));
+        assert_eq!(denom(4000, 3000, 128), Some(8));
+        assert_eq!(denom(4000, 3000, 1000), Some(4));
+        assert_eq!(denom(4000, 3000, 1001), Some(2));
+        // 20000 x 20000 = 400 Mpx: full decodes drop to 1/2 (100 Mpx).
+        assert_eq!(denom(20000, 20000, 0), Some(2));
+        // Largest possible JPEG header.
+        assert_eq!(denom(65535, 65535, 0), Some(8));
+        assert_eq!(denom(65535, 65535, 128), Some(8));
+    }
+
+    #[test]
+    fn generic_rejects_oversized_header() {
+        // 24-bit BMP header claiming 12000 x 12000 (144 Mpx, ~430 MB of RGB,
+        // under the image crate's own 512 MiB limit), with no pixel data.
+        let (w, h) = (12000i32, 12000i32);
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // file size
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel data offset
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+        bmp.extend_from_slice(&w.to_le_bytes());
+        bmp.extend_from_slice(&h.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&[0; 24]); // compression .. important colors
+        let e = decode_full(&bmp, 16384).err().unwrap();
+        assert!(e.contains("too large"), "{e}");
+    }
+
+    #[test]
+    fn thumbnail_png_and_jpeg() {
+        let img = RgbaImage::from_fn(800, 400, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])
+        });
+        for fmt in [
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+        ] {
+            let data = encode(&img, fmt);
+            let t = decode_thumbnail(&data, 128).unwrap();
+            assert_eq!((t.width, t.height), (128, 64), "{fmt:?}");
+            assert_eq!(t.pixels.len(), 128 * 64 * 4);
+            let f = decode_full(&data, 16384).unwrap();
+            assert_eq!((f.image.width, f.image.height), (800, 400));
+            let f = decode_full(&data, 200).unwrap();
+            assert_eq!(
+                (f.image.width, f.image.height, f.orig_width),
+                (200, 100, 800)
+            );
+        }
+    }
+
+    fn gif(frames: &[(u8, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+            for &(shade, ms) in frames {
+                let img = RgbaImage::from_pixel(40, 20, image::Rgba([shade, 0, 0, 255]));
+                let delay = image::Delay::from_numer_denom_ms(ms, 1);
+                enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))
+                    .unwrap();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn animated_gif_frames() {
+        let d = decode_full(&gif(&[(50, 200), (150, 0), (250, 50)]), 16384).unwrap();
+        assert_eq!((d.image.width, d.image.height), (40, 20));
+        let ms: Vec<u128> = d.frames.iter().map(|(_, t)| t.as_millis()).collect();
+        // A zero delay plays at 100 ms, like in browsers.
+        assert_eq!(ms, [200, 100, 50]);
+        assert_eq!(d.frames[1].0.pixels[0], 150);
+        // Scaled like the still image.
+        let d = decode_full(&gif(&[(50, 100), (150, 100)]), 20).unwrap();
+        assert_eq!((d.frames[0].0.width, d.frames[0].0.height), (20, 10));
+        // A single-frame GIF is a still image.
+        assert!(
+            decode_full(&gif(&[(50, 100)]), 16384)
+                .unwrap()
+                .frames
+                .is_empty()
+        );
+    }
+}

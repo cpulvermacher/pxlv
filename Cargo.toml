@@ -1,0 +1,59 @@
+[package]
+name = "pxlv"
+version = "0.13.2"
+edition = "2024"
+rust-version = "1.95"
+description = "Fast image viewer for directory trees and directories with millions of files"
+repository = "https://github.com/cpulvermacher/pxlv"
+readme = "README.md"
+
+[package.metadata.deb]
+maintainer = "cpulvermacher <cpulvermacher@users.noreply.github.com>"
+section = "graphics"
+extended-description = """\
+Image viewer with a folder tree, a virtualized thumbnail grid and a single \
+image or scrollable stream view. Shares the freedesktop thumbnail cache with \
+other applications. Runs natively on Wayland and X11."""
+depends = "$auto"
+recommends = "libxkbcommon-x11-0"
+assets = [
+    ["target/release/pxlv", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/pxlv/", "644"],
+]
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "persistence", "system_fonts"] }
+egui = { version = "0.37.0", default-features = false }
+fast_image_resize = "6.2.0"
+image = { version = "0.25.10", default-features = false, features = ["avif-native", "bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+libc = "0.2.191"
+lru = "0.19.2"
+md-5 = "0.11.0"
+parking_lot = "0.13.0"
+percent-encoding = "2.3.2"
+png = "0.18.1"
+rayon = "1.12.0"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+trash = "5.4.0"
+turbojpeg = "1.5.1"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+x11rb = { version = "0.13", features = ["xinput"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Image decoding is unusably slow unoptimized; optimize deps even in dev.
+[profile.dev.package."*"]
+opt-level = 3
+# No debug info for dependencies: cold builds ~25% faster, target dir and CI
+# cache less than half the size. Our own code keeps it.
+debug = false
+
+[dev-dependencies]
+egui_kittest = "0.37"
