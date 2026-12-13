@@ -77,7 +77,7 @@ jobs:
   check-macos:
     name: clippy, test (macOS)
     if: github.event_name != 'schedule'
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       RUSTUP_TOOLCHAIN: stable
       # Static libdav1d, as in the release build.
