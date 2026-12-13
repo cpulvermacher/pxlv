@@ -72,6 +72,11 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      # Compiles the packaged crate here, where no credentials are available, so
+      # the crates-io job can skip it.
+      - name: Verify crates.io package
+        run: cargo package --locked
+
       - name: Package
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -134,3 +139,38 @@ jobs:
             --notes-file notes/notes.md \
             "${opts[@]}" \
             --verify-tag
+
+  # Waits for manual approval: the crates-io environment must have a required
+  # reviewer (repository settings). Uses Trusted Publishing, so there is no
+  # stored API token, only one that expires after 30 minutes.
+  #
+  # Don't compile anything in this job: build scripts and proc macros of
+  # dependencies could use its credentials.
+  crates-io:
+    name: Publish to crates.io
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+
+      # --no-verify: already built in the build job, see above.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --no-verify
