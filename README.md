@@ -4,6 +4,8 @@ A fast image viewer for directory trees with support for JPEG, PNG, WebP, AVIF,
 animated GIF, BMP, TIFF and EXIF orientation info. It supports both Wayland
 and X11 (Rust, winit + wgpu).
 
+![pxlv in recursive mode](docs/screenshot.png)
+
 Layout is Geeqie-style: a folder tree and a thumbnail grid on the left, and the
 image on the right. The image area shows either a single image or a scrollable
 stream of images. Folders in the tree show a tiny thumbnail of an image they
