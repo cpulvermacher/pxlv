@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [0.15.0]
 - macOS (Apple Silicon) support and release builds
 - Case-only renames on case-insensitive filesystems
 - Rename folders (Ctrl+Shift+R, or right-click in the folder tree)
