@@ -1,0 +1,18 @@
+name: tmp dav1d probe
+on:
+  push:
+    branches: ["claude/**"]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          curl -fsSL https://downloads.videolan.org/pub/videolan/dav1d/ | grep -o 'href="[0-9][^"]*"' | tail -8
+          curl -fsSL "https://code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases?per_page=3" | jq -r '.[] | "\(.tag_name) \(.released_at)"'
+          latest=$(curl -fsSL "https://code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases?per_page=1" | jq -r '.[0].tag_name')
+          for v in 1.5.0 "$latest"; do
+            curl -fsSLO "https://downloads.videolan.org/pub/videolan/dav1d/$v/dav1d-$v.tar.xz"
+            echo "computed: $(sha256sum dav1d-$v.tar.xz)"
+            echo "published: $(curl -fsSL https://downloads.videolan.org/pub/videolan/dav1d/$v/dav1d-$v.tar.xz.sha256 || echo none)"
+          done
