@@ -22,10 +22,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+        shell: bash
         run: |
+          set -euo pipefail
           pinned=$(sed -n 's/^DAV1D_VERSION=//p' .github/workflows/build-dav1d.sh)
-          latest=$(curl -fsSL "https://code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases?per_page=1" | jq -r '.[0].tag_name')
+          latest=$(curl -fsSL "https://code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases?per_page=1" | jq -er '.[0].tag_name')
           echo "pinned $pinned, latest $latest"
+          for v in "$pinned" "$latest"; do
+            if ! [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::unexpected version '$v'"
+              exit 1
+            fi
+          done
           prefix="dav1d update:"
           issue=$(gh api "repos/$REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
             --jq "[.[] | select(.title | startswith(\"$prefix\"))][0].number // empty")

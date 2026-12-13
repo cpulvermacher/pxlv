@@ -444,13 +444,14 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         _ => io::Error::last_os_error(),
     };
     match err.raw_os_error() {
+        Some(libc::EEXIST) if is_case_change(from, to) => fs::rename(from, to),
         Some(libc::EEXIST) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "already exists",
         )),
         // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS).
         Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
-            if fs::symlink_metadata(to).is_ok() {
+            if fs::symlink_metadata(to).is_ok() && !is_case_change(from, to) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "already exists",
@@ -459,6 +460,30 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
             fs::rename(from, to)
         }
         _ => Err(err),
+    }
+}
+
+/// Whether `to` names the same file as `from` with a name differing only in
+/// case (case-insensitive filesystems, e.g. the macOS default), so renaming
+/// changes just the case. Distinct case-variant hard links on a
+/// case-sensitive filesystem are not told apart.
+pub fn is_case_change(from: &Path, to: &Path) -> bool {
+    let (Some(a), Some(b)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    if from.parent() != to.parent() || !names_differ_in_case(a, b) {
+        return false;
+    }
+    match (fs::symlink_metadata(from), fs::symlink_metadata(to)) {
+        (Ok(x), Ok(y)) => (x.dev(), x.ino()) == (y.dev(), y.ino()),
+        _ => false,
+    }
+}
+
+fn names_differ_in_case(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a != b && a.to_lowercase() == b.to_lowercase(),
+        _ => a != b && a.as_bytes().eq_ignore_ascii_case(b.as_bytes()),
     }
 }
 
@@ -486,7 +511,27 @@ fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
         return Ok(());
     }
     let err = io::Error::last_os_error();
+    // SAFETY: valid fd and NUL-terminated name; `st` is written by fstatat.
+    let stat_at = |name: &CStr| unsafe {
+        let mut st = std::mem::zeroed::<libc::stat>();
+        (libc::fstatat(fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0)
+            .then_some((st.st_dev, st.st_ino))
+    };
+    let case_change = || {
+        names_differ_in_case(from.file_name().unwrap(), to.file_name().unwrap())
+            && stat_at(&old).is_some()
+            && stat_at(&old) == stat_at(&new)
+    };
+    let plain_rename = || {
+        // SAFETY: as above.
+        if unsafe { libc::renameat(fd, old.as_ptr(), fd, new.as_ptr()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
     match err.raw_os_error() {
+        Some(libc::EEXIST) | Some(libc::ENOTEMPTY) if case_change() => plain_rename(),
         Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "already exists",
@@ -494,23 +539,13 @@ fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
         // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS). A plain
         // rename can only replace an empty directory, not a file.
         Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
-            // SAFETY: as above; `st` is written by fstatat.
-            let exists = unsafe {
-                let mut st = std::mem::zeroed::<libc::stat>();
-                libc::fstatat(fd, new.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0
-            };
-            if exists {
+            if stat_at(&new).is_some() && !case_change() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "already exists",
                 ));
             }
-            // SAFETY: as above.
-            if unsafe { libc::renameat(fd, old.as_ptr(), fd, new.as_ptr()) } == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
+            plain_rename()
         }
         _ => Err(err),
     }
@@ -724,6 +759,35 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(d.join("dst/b.jpg")).unwrap(), b"old");
         assert!(copy_file(&d.join("a.jpg"), &d).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn case_only_renames() {
+        let d = std::env::temp_dir().join(format!("pxlv-case-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("dir")).unwrap();
+        fs::write(d.join("a.jpg"), b"a").unwrap();
+        let names = || {
+            let mut v: Vec<String> = fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+
+        rename_noreplace(&d.join("a.jpg"), &d.join("A.jpg")).unwrap();
+        rename_dir(&d.join("dir"), &d.join("Dir")).unwrap();
+        assert_eq!(names(), ["A.jpg", "Dir"]);
+
+        // A different file whose name differs only in case (case-sensitive
+        // filesystems) is never replaced.
+        if fs::File::create_new(d.join("a.jpg")).is_ok() {
+            let e = rename_noreplace(&d.join("a.jpg"), &d.join("A.jpg")).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(d.join("A.jpg")).unwrap(), b"a");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

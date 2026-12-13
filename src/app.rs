@@ -68,7 +68,10 @@ fn rename_plan(items: &[(usize, PathBuf)], text: &str) -> Result<Arc<Vec<PathBuf
     if let [(_, src)] = items {
         fileops::check_name(text)?;
         let dst = src.with_file_name(text);
-        if dst != *src && std::fs::symlink_metadata(&dst).is_ok() {
+        if dst != *src
+            && std::fs::symlink_metadata(&dst).is_ok()
+            && !fileops::is_case_change(src, &dst)
+        {
             return Err(format!("\"{text}\" already exists"));
         }
         return Ok(Arc::new(vec![dst]));
