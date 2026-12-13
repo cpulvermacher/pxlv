@@ -2391,6 +2391,7 @@ dependencies = [
  "libc",
  "lru",
  "md-5",
+ "objc2-foundation 0.3.2",
  "parking_lot 0.13.0",
  "percent-encoding",
  "png",

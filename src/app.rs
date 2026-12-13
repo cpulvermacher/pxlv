@@ -140,7 +140,9 @@ pub struct App {
     recent_targets: Vec<PathBuf>,
     /// Recently opened directories, most recent first (path bar dropdown).
     recent_dirs: Vec<PathBuf>,
-    /// Touchpad pinch gestures (X11 / Wayland), if available.
+    /// Touchpad pinch gestures (X11 / Wayland), if available. On macOS
+    /// winit reports them itself (egui's `zoom_delta`).
+    #[cfg(target_os = "linux")]
     pinch: Option<std::sync::Arc<crate::gestures::Pinch>>,
     message: Option<Message>,
     /// Cached date and size of the current image: (key, date text, size).
@@ -217,6 +219,7 @@ impl App {
             .wgpu_render_state
             .as_ref()
             .map_or(8192, |rs| rs.device.limits().max_texture_dimension_2d);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut app = Self::build(
             cc.egui_ctx.clone(),
             settings,
@@ -224,7 +227,10 @@ impl App {
             ThumbCache::new(),
             start,
         );
-        app.pinch = crate::gestures::start(cc);
+        #[cfg(target_os = "linux")]
+        {
+            app.pinch = crate::gestures::start(cc);
+        }
         app
     }
 
@@ -294,6 +300,7 @@ impl App {
                 .into_iter()
                 .filter(|d| d.is_dir())
                 .collect(),
+            #[cfg(target_os = "linux")]
             pinch: None,
             message: None,
             date_cache: None,
@@ -493,7 +500,7 @@ impl App {
                 OpKind::Move(d) => format!("move to {}", dest(d)),
                 OpKind::Copy(d) => format!("copy to {}", dest(d)),
                 OpKind::Rename(_) => "rename".to_string(),
-                OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => "undo".to_string(),
+                OpKind::Restore(_) | OpKind::Untrash(_) | OpKind::UndoCopy => "undo".to_string(),
             };
             format!("Could not {verb}: {}", res.errors[0])
         } else {
@@ -508,7 +515,7 @@ impl App {
                 },
                 OpKind::Rename(_) => format!("Renamed {}", files(n)),
                 OpKind::Restore(_) => format!("Undone: {} back", files(n)),
-                OpKind::Untrash => format!("Undone: restored {} from trash", files(n)),
+                OpKind::Untrash(_) => format!("Undone: restored {} from trash", files(n)),
             };
             if !res.errors.is_empty() {
                 t.push_str(&format!("; {} failed: {}", res.errors.len(), res.errors[0]));
@@ -535,7 +542,7 @@ impl App {
             OpKind::Copy(_) => Some(UndoKind::Copy),
             OpKind::Rename(_) => Some(UndoKind::Rename),
             OpKind::Trash => Some(UndoKind::Trash),
-            OpKind::Delete | OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => None,
+            OpKind::Delete | OpKind::Restore(_) | OpKind::Untrash(_) | OpKind::UndoCopy => None,
         };
         if n > 0 || undo_kind.is_none() {
             self.undo = undo_kind
@@ -546,7 +553,7 @@ impl App {
                 });
         }
 
-        if matches!(job.kind, OpKind::Restore(_) | OpKind::Untrash) {
+        if matches!(job.kind, OpKind::Restore(_) | OpKind::Untrash(_)) {
             // Files came back (possibly into the view): rescan and select
             // them.
             self.want_select = res.new_paths.first().cloned();
@@ -712,8 +719,8 @@ impl App {
                 rec.files.into_iter().map(|(_, c)| c).enumerate().collect(),
             ),
             UndoKind::Trash => (
-                OpKind::Untrash,
-                rec.files.into_iter().map(|(o, _)| o).enumerate().collect(),
+                OpKind::Untrash(Arc::new(rec.files.iter().map(|(o, _)| o.clone()).collect())),
+                rec.files.into_iter().map(|(_, c)| c).enumerate().collect(),
             ),
             // The originals are untouched; the copies go to the trash.
             UndoKind::Copy => (
@@ -1815,10 +1822,13 @@ impl App {
         let mut wanted = Vec::new();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let sel = (!listing.is_empty()).then_some(self.selected);
-            self.viewer.pinch = self
-                .pinch
-                .as_ref()
-                .and_then(|p| p.take(ui.ctx().pixels_per_point()));
+            #[cfg(target_os = "linux")]
+            {
+                self.viewer.pinch = self
+                    .pinch
+                    .as_ref()
+                    .and_then(|p| p.take(ui.ctx().pixels_per_point()));
+            }
             let out = self
                 .viewer
                 .ui(ui, &listing, sel, &mut self.full, &mut self.thumbs);

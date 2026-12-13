@@ -59,11 +59,7 @@ impl<R: Send + 'static> Pool<R> {
                     .name(format!("{name}-{i}"))
                     .spawn(move || {
                         if nice != 0 {
-                            // SAFETY: setpriority on the calling thread (tid).
-                            unsafe {
-                                let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-                                libc::setpriority(libc::PRIO_PROCESS, tid, nice);
-                            }
+                            lower_priority(nice);
                         }
                         worker(&shared, &tx, &*notify)
                     })
@@ -136,4 +132,24 @@ impl<R: Send + 'static> Drop for Pool<R> {
         // and we don't want that to delay exit. Idle workers exit promptly.
         self.threads.clear();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn lower_priority(nice: i32) {
+    // SAFETY: setpriority on the calling thread (tid).
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, nice);
+    }
+}
+
+/// No per-thread nice on macOS: the utility QoS class instead.
+#[cfg(target_os = "macos")]
+fn lower_priority(_nice: i32) {
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
+    }
+    // SAFETY: applies to the calling thread only.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
 }

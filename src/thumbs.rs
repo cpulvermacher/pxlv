@@ -4,6 +4,8 @@
 //! Thumbnails live in `$XDG_CACHE_HOME/thumbnails/<flavor>/<md5(uri)>.png`
 //! and are shared with GNOME, KDE, file managers, etc. Failed attempts are
 //! recorded under `fail/pxlv-<version>/` so broken files aren't retried.
+//! On macOS without `$XDG_CACHE_HOME` they go to
+//! `~/Library/Caches/pxlv/thumbnails` instead.
 
 use std::fs;
 use std::io::Write;
@@ -141,10 +143,22 @@ pub enum ThumbOutcome {
     Failed,
 }
 
+#[cfg(not(target_os = "macos"))]
+fn cache_base() -> Option<PathBuf> {
+    dirs::cache_dir().map(|c| c.join("thumbnails"))
+}
+
+#[cfg(target_os = "macos")]
+fn cache_base() -> Option<PathBuf> {
+    match std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from) {
+        Some(x) if x.is_absolute() => Some(x.join("thumbnails")),
+        _ => dirs::cache_dir().map(|c| c.join("pxlv").join("thumbnails")),
+    }
+}
+
 impl ThumbCache {
     pub fn new() -> Self {
-        let dirs = dirs::cache_dir().map(|c| {
-            let base = c.join("thumbnails");
+        let dirs = cache_base().map(|base| {
             let fail_dir = base
                 .join("fail")
                 .join(concat!("pxlv-", env!("CARGO_PKG_VERSION")));

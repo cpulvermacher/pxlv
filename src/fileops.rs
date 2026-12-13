@@ -4,7 +4,7 @@
 //! Operations run on a background thread and report which entries were
 //! processed, so the UI can update the listing without rescanning.
 //! Moves never overwrite an existing file: same-filesystem moves use
-//! `renameat2(RENAME_NOREPLACE)`; cross-filesystem moves copy (preserving
+//! `renameat2(RENAME_NOREPLACE)` (macOS: `renamex_np(RENAME_EXCL)`); cross-filesystem moves copy (preserving
 //! permissions and timestamps, so date sorting is unaffected), fsync, and only
 //! then delete the source. Thumbnails in the shared cache are moved along or
 //! removed.
@@ -40,9 +40,9 @@ pub enum OpKind {
     /// Undo of a move or rename: put each item back at the given path (in
     /// item order). Never overwrites.
     Restore(Arc<Vec<PathBuf>>),
-    /// Undo of a trash: restore the most recently trashed file of each item's
-    /// original path from the trash. Never overwrites.
-    Untrash,
+    /// Undo of a trash: put each item back at the given original path (in
+    /// item order). Never overwrites.
+    Untrash(Arc<Vec<PathBuf>>),
 }
 
 impl OpKind {
@@ -53,7 +53,7 @@ impl OpKind {
             OpKind::Move(_) => "Moving",
             OpKind::Copy(_) => "Copying",
             OpKind::Rename(_) => "Renaming",
-            OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => "Undoing",
+            OpKind::Restore(_) | OpKind::Untrash(_) | OpKind::UndoCopy => "Undoing",
         }
     }
 }
@@ -148,8 +148,8 @@ fn run(
             rename_all(&items, targets, thumbs, progress, cancel, &mut res);
             return res;
         }
-        OpKind::Untrash => {
-            untrash_all(&items, progress, cancel, &mut res);
+        OpKind::Untrash(targets) => {
+            untrash_all(&items, targets, progress, cancel, &mut res);
             return res;
         }
         _ => {}
@@ -160,12 +160,10 @@ fn run(
             break;
         }
         let r = match kind {
-            OpKind::Trash | OpKind::UndoCopy => {
-                trash::delete(&path).map_err(|e| e.to_string()).map(|()| {
-                    thumbs.remove(&path);
-                    res.undo.push((path.clone(), path.clone()));
-                })
-            }
+            OpKind::Trash | OpKind::UndoCopy => trash_file(&path).map(|trashed| {
+                thumbs.remove(&path);
+                res.undo.push((path.clone(), trashed));
+            }),
             OpKind::Copy(dir) => copy_file(&path, dir)
                 .map_err(|e| e.to_string())
                 .map(|dest| res.undo.push((path.clone(), dest))),
@@ -191,7 +189,7 @@ fn run(
                     _ => Err(format!("cannot move back to {}", target.display())),
                 }
             }
-            OpKind::Rename(_) | OpKind::Untrash => unreachable!(),
+            OpKind::Rename(_) | OpKind::Untrash(_) => unreachable!(),
         };
         match r {
             Ok(()) => res.done.push(i),
@@ -209,10 +207,47 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-/// Restore each item's original path (`items[k].1`) from the trash: the most
-/// recently trashed file that came from there. Never overwrites.
+#[cfg(target_os = "linux")]
+fn trash_file(path: &Path) -> Result<PathBuf, String> {
+    trash::delete(path)
+        .map(|()| path.to_path_buf())
+        .map_err(|e| e.to_string())
+}
+
+/// Returns where the file ended up in the trash.
+#[cfg(target_os = "macos")]
+fn trash_file(path: &Path) -> Result<PathBuf, String> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStringExt;
+    use std::ptr::NonNull;
+    let c = cstr(path).map_err(|e| e.to_string())?;
+    // SAFETY: valid NUL-terminated path.
+    let url = unsafe {
+        NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+            NonNull::new(c.as_ptr().cast_mut()).unwrap(),
+            false,
+            None,
+        )
+    };
+    let mut out = None;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut out))
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let out = out.ok_or("no path in trash")?;
+    // SAFETY: NUL-terminated, valid as long as `out`.
+    let bytes = unsafe { CStr::from_ptr(out.fileSystemRepresentation().as_ptr()) };
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(
+        bytes.to_bytes().to_vec(),
+    )))
+}
+
+/// Restore `targets[k]` from the trash: the most recently trashed file that
+/// came from there. Never overwrites.
+#[cfg(target_os = "linux")]
 fn untrash_all(
     items: &[(usize, PathBuf)],
+    targets: &[PathBuf],
     progress: &AtomicUsize,
     cancel: &AtomicBool,
     res: &mut OpResult,
@@ -225,10 +260,10 @@ fn untrash_all(
             return;
         }
     };
-    let wanted: HashMap<&Path, usize> = items
+    let wanted: HashMap<&Path, usize> = targets
         .iter()
         .enumerate()
-        .map(|(k, (_, p))| (p.as_path(), k))
+        .map(|(k, p)| (p.as_path(), k))
         .collect();
     let mut found: Vec<Option<trash::TrashItem>> = vec![None; items.len()];
     for t in trashed {
@@ -241,7 +276,7 @@ fn untrash_all(
             found[k] = Some(t);
         }
     }
-    for ((i, path), t) in items.iter().zip(found) {
+    for (((i, _), path), t) in items.iter().zip(targets).zip(found) {
         if cancel.load(Ordering::Relaxed) {
             res.cancelled = true;
             break;
@@ -258,6 +293,35 @@ fn untrash_all(
                 res.done.push(*i);
                 res.new_paths.push(path.clone());
             }
+            Err(e) => res.errors.push(format!("{}: {e}", file_name(path))),
+        }
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Move each trashed file (`items[k].1`) back to `targets[k]`. Never
+/// overwrites.
+#[cfg(target_os = "macos")]
+fn untrash_all(
+    items: &[(usize, PathBuf)],
+    targets: &[PathBuf],
+    progress: &AtomicUsize,
+    cancel: &AtomicBool,
+    res: &mut OpResult,
+) {
+    for ((i, trashed), path) in items.iter().zip(targets) {
+        if cancel.load(Ordering::Relaxed) {
+            res.cancelled = true;
+            break;
+        }
+        match rename_noreplace(trashed, path) {
+            Ok(()) => {
+                res.done.push(*i);
+                res.new_paths.push(path.clone());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => res
+                .errors
+                .push(format!("{}: no longer in the trash", file_name(path))),
             Err(e) => res.errors.push(format!("{}: {e}", file_name(path))),
         }
         progress.fetch_add(1, Ordering::Relaxed);
@@ -337,10 +401,11 @@ fn rename_all(
     }
 }
 
-/// `rename(from, to)` that fails instead of replacing an existing `to`.
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+/// Raw `rename` that fails with `EEXIST` instead of replacing `to`.
+fn rename_excl(from: &Path, to: &Path) -> io::Result<i32> {
     let (s, d) = (cstr(from)?, cstr(to)?);
     // SAFETY: valid NUL-terminated paths.
+    #[cfg(target_os = "linux")]
     let r = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
@@ -350,17 +415,25 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
             libc::RENAME_NOREPLACE,
         )
     };
-    if r == 0 {
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
+    // SAFETY: valid NUL-terminated paths.
+    #[cfg(target_os = "macos")]
+    let r = unsafe { libc::renamex_np(s.as_ptr(), d.as_ptr(), libc::RENAME_EXCL) };
+    Ok(r)
+}
+
+/// `rename(from, to)` that fails instead of replacing an existing `to`.
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    let err = match rename_excl(from, to)? {
+        0 => return Ok(()),
+        _ => io::Error::last_os_error(),
+    };
     match err.raw_os_error() {
         Some(libc::EEXIST) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "already exists",
         )),
         // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS).
-        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
             if fs::symlink_metadata(to).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -417,21 +490,10 @@ pub fn move_file(src: &Path, dir: &Path) -> io::Result<PathBuf> {
     if dest == src {
         return Err(io::Error::other("source and destination are the same"));
     }
-    let (s, d) = (cstr(src)?, cstr(&dest)?);
-    // SAFETY: valid NUL-terminated paths.
-    let r = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            s.as_ptr(),
-            libc::AT_FDCWD,
-            d.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
+    let err = match rename_excl(src, &dest)? {
+        0 => return Ok(dest),
+        _ => io::Error::last_os_error(),
     };
-    if r == 0 {
-        return Ok(dest);
-    }
-    let err = io::Error::last_os_error();
     match err.raw_os_error() {
         Some(libc::EEXIST) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -439,7 +501,7 @@ pub fn move_file(src: &Path, dir: &Path) -> io::Result<PathBuf> {
         )),
         Some(libc::EXDEV) => copy_then_remove(src, &dest).map(|()| dest),
         // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS).
-        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
             if fs::symlink_metadata(&dest).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
