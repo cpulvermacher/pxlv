@@ -4,12 +4,12 @@
 //! Operations run on a background thread and report which entries were
 //! processed, so the UI can update the listing without rescanning.
 //! Moves never overwrite an existing file: same-filesystem moves use
-//! `renameat2(RENAME_NOREPLACE)` (macOS: `renamex_np(RENAME_EXCL)`); cross-filesystem moves copy (preserving
-//! permissions and timestamps, so date sorting is unaffected), fsync, and only
-//! then delete the source. Thumbnails in the shared cache are moved along or
+//! `renameat2(RENAME_NOREPLACE)` (macOS: `renameatx_np(RENAME_EXCL)`);
+//! cross-filesystem moves copy (preserving permissions and timestamps, so date
+//! sorting is unaffected), fsync, and only then delete the source. Thumbnails in the shared cache are moved along or
 //! removed.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -43,6 +43,12 @@ pub enum OpKind {
     /// Undo of a trash: put each item back at the given original path (in
     /// item order). Never overwrites.
     Untrash(Arc<Vec<PathBuf>>),
+    /// Rename a directory (the single item) to this path in the same parent.
+    /// Never overwrites. `undo` marks the undo of an earlier directory rename.
+    RenameDir {
+        to: PathBuf,
+        undo: bool,
+    },
 }
 
 impl OpKind {
@@ -52,7 +58,8 @@ impl OpKind {
             OpKind::Delete => "Deleting",
             OpKind::Move(_) => "Moving",
             OpKind::Copy(_) => "Copying",
-            OpKind::Rename(_) => "Renaming",
+            OpKind::Rename(_) | OpKind::RenameDir { undo: false, .. } => "Renaming",
+            OpKind::RenameDir { undo: true, .. } => "Undoing",
             OpKind::Restore(_) | OpKind::Untrash(_) | OpKind::UndoCopy => "Undoing",
         }
     }
@@ -152,6 +159,20 @@ fn run(
             untrash_all(&items, targets, progress, cancel, &mut res);
             return res;
         }
+        OpKind::RenameDir { to, .. } => {
+            for (i, from) in &items {
+                match rename_dir(from, to) {
+                    Ok(()) => {
+                        res.done.push(*i);
+                        res.new_paths.push(to.clone());
+                        res.undo.push((from.clone(), to.clone()));
+                    }
+                    Err(e) => res.errors.push(format!("{}: {e}", file_name(from))),
+                }
+                progress.fetch_add(1, Ordering::Relaxed);
+            }
+            return res;
+        }
         _ => {}
     }
     for (k, (i, path)) in items.into_iter().enumerate() {
@@ -189,7 +210,7 @@ fn run(
                     _ => Err(format!("cannot move back to {}", target.display())),
                 }
             }
-            OpKind::Rename(_) | OpKind::Untrash(_) => unreachable!(),
+            OpKind::Rename(_) | OpKind::Untrash(_) | OpKind::RenameDir { .. } => unreachable!(),
         };
         match r {
             Ok(()) => res.done.push(i),
@@ -218,7 +239,6 @@ fn trash_file(path: &Path) -> Result<PathBuf, String> {
 #[cfg(target_os = "macos")]
 fn trash_file(path: &Path) -> Result<PathBuf, String> {
     use objc2_foundation::{NSFileManager, NSURL};
-    use std::ffi::CStr;
     use std::os::unix::ffi::OsStringExt;
     use std::ptr::NonNull;
     let c = cstr(path).map_err(|e| e.to_string())?;
@@ -401,24 +421,20 @@ fn rename_all(
     }
 }
 
+/// Raw `renameat` that fails with `EEXIST` instead of replacing `new`.
+fn renameat_excl(fd: i32, old: &CStr, new: &CStr) -> i32 {
+    // SAFETY: NUL-terminated names; `fd` is a directory fd or `AT_FDCWD`.
+    #[cfg(target_os = "linux")]
+    let r = unsafe { libc::renameat2(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_NOREPLACE) };
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    let r = unsafe { libc::renameatx_np(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_EXCL) };
+    r
+}
+
 /// Raw `rename` that fails with `EEXIST` instead of replacing `to`.
 fn rename_excl(from: &Path, to: &Path) -> io::Result<i32> {
-    let (s, d) = (cstr(from)?, cstr(to)?);
-    // SAFETY: valid NUL-terminated paths.
-    #[cfg(target_os = "linux")]
-    let r = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            s.as_ptr(),
-            libc::AT_FDCWD,
-            d.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    // SAFETY: valid NUL-terminated paths.
-    #[cfg(target_os = "macos")]
-    let r = unsafe { libc::renamex_np(s.as_ptr(), d.as_ptr(), libc::RENAME_EXCL) };
-    Ok(r)
+    Ok(renameat_excl(libc::AT_FDCWD, &cstr(from)?, &cstr(to)?))
 }
 
 /// `rename(from, to)` that fails instead of replacing an existing `to`.
@@ -441,6 +457,60 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
                 ));
             }
             fs::rename(from, to)
+        }
+        _ => Err(err),
+    }
+}
+
+/// Rename `from` to `to` within the same parent, relative to one handle on
+/// the parent so both names resolve in the same directory. Never overwrites.
+fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
+    let (Some(parent), Some(old), Some(new)) = (from.parent(), from.file_name(), to.file_name())
+    else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    if to.parent() != Some(parent) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_DIRECTORY;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(parent)?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+    let (old, new) = (cstr(Path::new(old))?, cstr(Path::new(new))?);
+    if renameat_excl(fd, &old, &new) == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "already exists",
+        )),
+        // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS). A plain
+        // rename can only replace an empty directory, not a file.
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
+            // SAFETY: as above; `st` is written by fstatat.
+            let exists = unsafe {
+                let mut st = std::mem::zeroed::<libc::stat>();
+                libc::fstatat(fd, new.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0
+            };
+            if exists {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "already exists",
+                ));
+            }
+            // SAFETY: as above.
+            if unsafe { libc::renameat(fd, old.as_ptr(), fd, new.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
         }
         _ => Err(err),
     }
@@ -604,6 +674,27 @@ mod tests {
         assert!(d.join("b.jpg").exists());
 
         assert!(move_file(&d.join("dst/a.jpg"), &d.join("dst")).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_dir_never_overwrites() {
+        let d = std::env::temp_dir().join(format!("pxlv-renamedir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("a/x")).unwrap();
+        fs::create_dir_all(d.join("empty")).unwrap();
+        fs::write(d.join("file"), b"keep").unwrap();
+
+        for taken in ["empty", "file"] {
+            let e = rename_dir(&d.join("a"), &d.join(taken)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert!(d.join("empty").is_dir());
+        assert_eq!(fs::read(d.join("file")).unwrap(), b"keep");
+        assert!(rename_dir(&d.join("a"), &d.join("empty/b")).is_err());
+
+        rename_dir(&d.join("a"), &d.join("b")).unwrap();
+        assert!(d.join("b/x").is_dir() && !d.join("a").exists());
         let _ = fs::remove_dir_all(&d);
     }
 

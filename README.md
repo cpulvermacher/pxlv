@@ -18,7 +18,7 @@ and the folder order in recursive mode.
 File operations: move to trash (freedesktop trash, restorable from file
 manager), delete permanently (with confirmation), and move to another folder
 (dialog with recent destinations, or drag thumbnails onto a folder in the
-tree). Operations work on the selected files, or on the current file if nothing is
+tree). Folders can be renamed from the tree. Operations work on the selected files, or on the current file if nothing is
 selected. 
 
 On macOS, Ctrl in the key bindings below is Cmd, trashed files go to the
@@ -66,6 +66,7 @@ decoded; with it on, the thumbnail is shown scaled up (blurry) until then.
 | Ctrl+C | copy to folder… (same dialog; never overwrites, keeps timestamps) |
 | Ctrl+R | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |
 | Drag thumbnails onto a tree folder | move there |
+| Ctrl+Shift+R, right-click a tree folder | rename the current / that folder |
 | Ctrl+Z | undo the last move, copy (copies go to the trash), trash or rename |
 | `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
 | Ctrl+, | settings (thumbnail size, preview) |
@@ -78,6 +79,8 @@ decoded; with it on, the thumbnail is shown scaled up (blurry) until then.
   preserve permissions and timestamps (so date order is unchanged), fsync,
   check the size, and only then delete the source. Conflicts are reported and
   the source is left in place.
+- Folder renames never overwrite either. Thumbnails of the files inside are
+  not moved along and get regenerated.
 - Operations run in the background with progress and a Cancel button. The
   listing is updated in place rather than rescanned, so this stays fast in huge
   directories (20k files move in about 0.5 s and trash in about 2 s).

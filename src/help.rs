@@ -69,6 +69,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Rename; several files: template with {name} and {ext}",
             ),
             ("Drag thumbnails onto a folder", "Move there"),
+            (
+                "Ctrl+Shift+R",
+                "Rename the current folder (other folders: right-click in the tree)",
+            ),
             ("Ctrl+Z", "Undo the last move, copy, trash or rename"),
         ],
     ),
