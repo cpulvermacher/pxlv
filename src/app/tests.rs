@@ -409,6 +409,48 @@ fn undo_rename_with_swapped_names() {
 }
 
 #[test]
+fn rename_current_folder_and_undo() {
+    let f = Fixture::new("rename-dir");
+    let mut h = f.harness(f.dir().join("c.jpg"), Settings::default());
+    press_mod(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    assert!(matches!(h.state().dialog, Dialog::RenameDir { .. }));
+    h.step(); // the whole name is selected
+    type_text(&mut h, "pics");
+    h.step();
+    press(&mut h, Key::Enter);
+    let new = f.root.join("pics");
+    wait(&mut h, "rename and rescan", |a| {
+        a.op.is_none() && a.scan.is_none() && a.dir == new
+    });
+    assert!(new.join("c.jpg").is_file() && !f.dir().exists());
+    assert_eq!(selected_name(h.state()), "c.jpg");
+    assert_eq!(h.state().listing.root, new);
+
+    press_mod(&mut h, Modifiers::COMMAND, Key::Z);
+    let old = f.dir();
+    wait(&mut h, "undo", |a| {
+        a.op.is_none() && a.scan.is_none() && a.dir == old
+    });
+    assert!(f.dir().join("c.jpg").is_file() && !new.exists());
+    assert_eq!(selected_name(h.state()), "c.jpg");
+}
+
+#[test]
+fn rename_folder_never_overwrites() {
+    let f = Fixture::new("rename-dir-taken");
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.state_mut().open_rename_dir_dialog(f.dir().join("sub"));
+    h.step();
+    type_text(&mut h, "a.jpg");
+    h.step();
+    press(&mut h, Key::Enter);
+    wait(&mut h, "rename", |a| a.op.is_none() && a.message.is_some());
+    let m = h.state().message.as_ref().unwrap();
+    assert!(m.error && m.text.contains("already exists"), "{}", m.text);
+    assert!(f.dir().join("sub/f.jpg").is_file());
+}
+
+#[test]
 fn permanent_delete_clears_undo() {
     let f = Fixture::new("undo-delete");
     let mut h = f.harness(f.dir(), Settings::default());

@@ -51,6 +51,12 @@ enum Dialog {
         plan: Result<Arc<Vec<PathBuf>>, String>,
         focus: bool,
     },
+    RenameDir {
+        path: PathBuf,
+        text: String,
+        error: Option<String>,
+        focus: bool,
+    },
 }
 
 /// New paths for renaming `items` according to `text`: the new file name for
@@ -94,6 +100,7 @@ enum UndoKind {
     Move,
     Copy,
     Rename,
+    RenameDir,
     Trash,
 }
 
@@ -492,7 +499,8 @@ impl App {
                 OpKind::Delete => "delete".to_string(),
                 OpKind::Move(d) => format!("move to {}", dest(d)),
                 OpKind::Copy(d) => format!("copy to {}", dest(d)),
-                OpKind::Rename(_) => "rename".to_string(),
+                OpKind::Rename(_) | OpKind::RenameDir { undo: false, .. } => "rename".to_string(),
+                OpKind::RenameDir { undo: true, .. } => "undo".to_string(),
                 OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => "undo".to_string(),
             };
             format!("Could not {verb}: {}", res.errors[0])
@@ -507,6 +515,10 @@ impl App {
                     n => format!("Undone: moved {} copies to trash", fmt_n(n)),
                 },
                 OpKind::Rename(_) => format!("Renamed {}", files(n)),
+                OpKind::RenameDir { to, undo: false } => format!("Renamed folder to {}", dest(to)),
+                OpKind::RenameDir { to, undo: true } => {
+                    format!("Undone: renamed back to {}", dest(to))
+                }
                 OpKind::Restore(_) => format!("Undone: {} back", files(n)),
                 OpKind::Untrash => format!("Undone: restored {} from trash", files(n)),
             };
@@ -534,8 +546,13 @@ impl App {
             OpKind::Move(_) => Some(UndoKind::Move),
             OpKind::Copy(_) => Some(UndoKind::Copy),
             OpKind::Rename(_) => Some(UndoKind::Rename),
+            OpKind::RenameDir { undo: false, .. } => Some(UndoKind::RenameDir),
             OpKind::Trash => Some(UndoKind::Trash),
-            OpKind::Delete | OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => None,
+            OpKind::Delete
+            | OpKind::Restore(_)
+            | OpKind::Untrash
+            | OpKind::UndoCopy
+            | OpKind::RenameDir { undo: true, .. } => None,
         };
         if n > 0 || undo_kind.is_none() {
             self.undo = undo_kind
@@ -544,6 +561,13 @@ impl App {
                     kind,
                     files: res.undo.clone(),
                 });
+        }
+
+        if let OpKind::RenameDir { .. } = &job.kind {
+            if let Some((from, to)) = res.undo.first() {
+                self.dir_renamed(from, to);
+            }
+            return;
         }
 
         if matches!(job.kind, OpKind::Restore(_) | OpKind::Untrash) {
@@ -674,6 +698,52 @@ impl App {
         };
     }
 
+    fn open_rename_dir_dialog(&mut self, path: PathBuf) {
+        let Some(name) = path.file_name() else { return };
+        let text = name.to_string_lossy().into_owned();
+        self.dialog = Dialog::RenameDir {
+            path,
+            text,
+            error: None,
+            focus: true,
+        };
+    }
+
+    /// Follow a renamed directory: the current folder, the listing (if it
+    /// is inside), the tree, and remembered folders.
+    fn dir_renamed(&mut self, from: &Path, to: &Path) {
+        let map = |p: &Path| match p.strip_prefix(from) {
+            Ok(rest) if rest.as_os_str().is_empty() => Some(to.to_path_buf()),
+            Ok(rest) => Some(to.join(rest)),
+            Err(_) => None,
+        };
+        for d in self.recent_dirs.iter_mut().chain(&mut self.recent_targets) {
+            if let Some(p) = map(d) {
+                *d = p;
+            }
+        }
+        if let Some(parent) = from.parent() {
+            self.tree.refresh(parent);
+        }
+        let inside = self.dir.starts_with(from);
+        if inside || (self.recursive && from.starts_with(&self.dir)) {
+            if inside {
+                self.dir = map(&self.dir).unwrap();
+                self.path_edit = self.dir.display().to_string();
+                self.tree.reveal(&self.dir);
+            }
+            if !self.listing.is_empty() {
+                let path_of = |i: usize| {
+                    let p = self.listing.path(i);
+                    map(&p).unwrap_or(p)
+                };
+                self.want_select = Some(path_of(self.selected));
+                self.want_marks = Some(self.marks.iter().map(path_of).collect());
+            }
+            self.start_scan();
+        }
+    }
+
     fn open_delete_dialog(&mut self) {
         let items = self.targets();
         if !items.is_empty() {
@@ -711,6 +781,16 @@ impl App {
                 OpKind::Restore(Arc::new(rec.files.iter().map(|(o, _)| o.clone()).collect())),
                 rec.files.into_iter().map(|(_, c)| c).enumerate().collect(),
             ),
+            UndoKind::RenameDir => {
+                let (orig, cur) = rec.files.into_iter().next().unwrap();
+                (
+                    OpKind::RenameDir {
+                        to: orig,
+                        undo: true,
+                    },
+                    vec![(0, cur)],
+                )
+            }
             UndoKind::Trash => (
                 OpKind::Untrash,
                 rec.files.into_iter().map(|(o, _)| o).enumerate().collect(),
@@ -1087,6 +1167,73 @@ impl App {
                     focus: false,
                 };
             }
+            Dialog::RenameDir {
+                path,
+                mut text,
+                mut error,
+                focus,
+            } => {
+                let mut confirm = false;
+                let mut close = false;
+                let modal =
+                    egui::Modal::new(egui::Id::unique("rename_dir_dialog")).show(ctx, |ui| {
+                        ui.set_width(520.0);
+                        ui.heading("Rename folder");
+                        ui.add_space(6.0);
+                        let out = egui::TextEdit::singleline(&mut text)
+                            .desired_width(f32::INFINITY)
+                            .show(ui);
+                        if focus {
+                            out.response.request_focus();
+                            let mut state = out.state.clone();
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(text.chars().count()),
+                                )));
+                            state.store(ui.ctx(), out.response.id);
+                        }
+                        if out.response.changed() {
+                            error = fileops::check_name(&text).err();
+                        }
+                        if out.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            confirm = true;
+                        }
+                        if let Some(e) = &error {
+                            ui.colored_label(ui.visuals().error_fg_color, e);
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(error.is_none(), egui::Button::new("Rename"))
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if close || modal.should_close() {
+                    return;
+                }
+                if confirm && error.is_none() {
+                    let to = path.with_file_name(&text);
+                    if to == path {
+                        return;
+                    }
+                    self.start_op(OpKind::RenameDir { to, undo: false }, vec![(0, path)], 0);
+                    return;
+                }
+                self.dialog = Dialog::RenameDir {
+                    path,
+                    text,
+                    error,
+                    focus: false,
+                };
+            }
         }
     }
 
@@ -1220,6 +1367,9 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
             self.trash_targets();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::R)) {
+            self.open_rename_dir_dialog(self.dir.clone());
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
             self.open_rename_dialog();
@@ -1759,6 +1909,9 @@ impl App {
                             let out = self.tree.ui(ui);
                             if let Some(dir) = out.clicked.filter(|d| *d != self.dir) {
                                 self.navigate(dir, None);
+                            }
+                            if let Some(dir) = out.rename {
+                                self.open_rename_dir_dialog(dir);
                             }
                             if let Some((dir, files)) =
                                 out.dropped.filter(|(_, f)| f.listing_id == self.listing.id)
