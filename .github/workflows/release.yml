@@ -113,8 +113,6 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
       TAG: ${{ inputs.tag || github.ref_name }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
-      # dav1d-sys builds a static libdav1d, so the binary needs no Homebrew.
-      SYSTEM_DEPS_DAV1D_BUILD_INTERNAL: always
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -125,6 +123,11 @@ jobs:
         run: |
           brew install meson ninja pkgconf
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Build dav1d
+        run: |
+          .github/workflows/build-dav1d.sh "$RUNNER_TEMP/dav1d"
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Build
         run: cargo build --release --locked

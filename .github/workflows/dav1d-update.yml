@@ -1,0 +1,47 @@
+name: dav1d update check
+
+on:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Compare pinned and latest dav1d
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          pinned=$(sed -n 's/^DAV1D_VERSION=//p' .github/workflows/build-dav1d.sh)
+          latest=$(curl -fsSL "https://code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases?per_page=1" | jq -r '.[0].tag_name')
+          echo "pinned $pinned, latest $latest"
+          prefix="dav1d update:"
+          issue=$(gh api "repos/$REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq "[.[] | select(.title | startswith(\"$prefix\"))][0].number // empty")
+          newest=$(printf '%s\n%s\n' "$pinned" "$latest" | sort -V | tail -n 1)
+          if [ "$newest" = "$pinned" ]; then
+            if [ -n "$issue" ]; then
+              gh api -X PATCH "repos/$REPO/issues/$issue" -f state=closed > /dev/null
+            fi
+            exit 0
+          fi
+          title="$prefix $latest released (pinned: $pinned)"
+          body="dav1d $latest is out: https://code.videolan.org/videolan/dav1d/-/releases/$latest
+
+          Update \`DAV1D_VERSION\` and \`DAV1D_SHA256\` in \`.github/workflows/build-dav1d.sh\` (hash: https://downloads.videolan.org/pub/videolan/dav1d/$latest/dav1d-$latest.tar.xz.sha256)."
+          if [ -n "$issue" ]; then
+            gh api -X PATCH "repos/$REPO/issues/$issue" -f title="$title" -f body="$body" > /dev/null
+          else
+            gh api "repos/$REPO/issues" -f title="$title" -f body="$body" > /dev/null
+          fi
