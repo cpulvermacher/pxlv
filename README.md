@@ -2,7 +2,7 @@
 
 A fast image viewer for directory trees with support for JPEG, PNG, WebP, AVIF,
 animated GIF, BMP, TIFF and EXIF orientation info. It supports both Wayland
-and X11 (Rust, winit + wgpu).
+and X11, and macOS on Apple Silicon (Rust, winit + wgpu).
 
 ![pxlv in recursive mode](docs/screenshot.png)
 
@@ -20,6 +20,11 @@ manager), delete permanently (with confirmation), and move to another folder
 (dialog with recent destinations, or drag thumbnails onto a folder in the
 tree). Folders can be renamed from the tree. Operations work on the selected files, or on the current file if nothing is
 selected. 
+
+On macOS, Ctrl in the key bindings below is Cmd, trashed files go to the
+Finder trash (undo with Cmd+Z, but not "Put Back" in Finder), and thumbnails
+are cached in `~/Library/Caches/pxlv/thumbnails` unless `$XDG_CACHE_HOME` is
+set.
 
 ## Keys
 
@@ -123,4 +128,11 @@ With the same dependencies installed, the latest release can also be built and
 installed from crates.io:
 
     cargo install pxlv --locked
+
+On macOS (Apple Silicon), release downloads contain `pxlv.app`; it is not
+notarized, so remove the quarantine flag after a browser download
+(`xattr -dr com.apple.quarantine pxlv.app`). To build, with Homebrew:
+
+    brew install dav1d pkgconf cmake
+    cargo build --release
 

@@ -4,12 +4,12 @@
 //! Operations run on a background thread and report which entries were
 //! processed, so the UI can update the listing without rescanning.
 //! Moves never overwrite an existing file: same-filesystem moves use
-//! `renameat2(RENAME_NOREPLACE)`; cross-filesystem moves copy (preserving
-//! permissions and timestamps, so date sorting is unaffected), fsync, and only
-//! then delete the source. Thumbnails in the shared cache are moved along or
+//! `renameat2(RENAME_NOREPLACE)` (macOS: `renameatx_np(RENAME_EXCL)`);
+//! cross-filesystem moves copy (preserving permissions and timestamps, so date
+//! sorting is unaffected), fsync, and only then delete the source. Thumbnails in the shared cache are moved along or
 //! removed.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -40,9 +40,9 @@ pub enum OpKind {
     /// Undo of a move or rename: put each item back at the given path (in
     /// item order). Never overwrites.
     Restore(Arc<Vec<PathBuf>>),
-    /// Undo of a trash: restore the most recently trashed file of each item's
-    /// original path from the trash. Never overwrites.
-    Untrash,
+    /// Undo of a trash: put each item back at the given original path (in
+    /// item order). Never overwrites.
+    Untrash(Arc<Vec<PathBuf>>),
     /// Rename a directory (the single item) to this path in the same parent.
     /// Never overwrites. `undo` marks the undo of an earlier directory rename.
     RenameDir {
@@ -60,7 +60,7 @@ impl OpKind {
             OpKind::Copy(_) => "Copying",
             OpKind::Rename(_) | OpKind::RenameDir { undo: false, .. } => "Renaming",
             OpKind::RenameDir { undo: true, .. } => "Undoing",
-            OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => "Undoing",
+            OpKind::Restore(_) | OpKind::Untrash(_) | OpKind::UndoCopy => "Undoing",
         }
     }
 }
@@ -155,8 +155,8 @@ fn run(
             rename_all(&items, targets, thumbs, progress, cancel, &mut res);
             return res;
         }
-        OpKind::Untrash => {
-            untrash_all(&items, progress, cancel, &mut res);
+        OpKind::Untrash(targets) => {
+            untrash_all(&items, targets, progress, cancel, &mut res);
             return res;
         }
         OpKind::RenameDir { to, .. } => {
@@ -181,12 +181,10 @@ fn run(
             break;
         }
         let r = match kind {
-            OpKind::Trash | OpKind::UndoCopy => {
-                trash::delete(&path).map_err(|e| e.to_string()).map(|()| {
-                    thumbs.remove(&path);
-                    res.undo.push((path.clone(), path.clone()));
-                })
-            }
+            OpKind::Trash | OpKind::UndoCopy => trash_file(&path).map(|trashed| {
+                thumbs.remove(&path);
+                res.undo.push((path.clone(), trashed));
+            }),
             OpKind::Copy(dir) => copy_file(&path, dir)
                 .map_err(|e| e.to_string())
                 .map(|dest| res.undo.push((path.clone(), dest))),
@@ -212,7 +210,7 @@ fn run(
                     _ => Err(format!("cannot move back to {}", target.display())),
                 }
             }
-            OpKind::Rename(_) | OpKind::Untrash | OpKind::RenameDir { .. } => unreachable!(),
+            OpKind::Rename(_) | OpKind::Untrash(_) | OpKind::RenameDir { .. } => unreachable!(),
         };
         match r {
             Ok(()) => res.done.push(i),
@@ -230,10 +228,46 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-/// Restore each item's original path (`items[k].1`) from the trash: the most
-/// recently trashed file that came from there. Never overwrites.
+#[cfg(target_os = "linux")]
+fn trash_file(path: &Path) -> Result<PathBuf, String> {
+    trash::delete(path)
+        .map(|()| path.to_path_buf())
+        .map_err(|e| e.to_string())
+}
+
+/// Returns where the file ended up in the trash.
+#[cfg(target_os = "macos")]
+fn trash_file(path: &Path) -> Result<PathBuf, String> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    use std::os::unix::ffi::OsStringExt;
+    use std::ptr::NonNull;
+    let c = cstr(path).map_err(|e| e.to_string())?;
+    // SAFETY: valid NUL-terminated path.
+    let url = unsafe {
+        NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+            NonNull::new(c.as_ptr().cast_mut()).unwrap(),
+            false,
+            None,
+        )
+    };
+    let mut out = None;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut out))
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let out = out.ok_or("no path in trash")?;
+    // SAFETY: NUL-terminated, valid as long as `out`.
+    let bytes = unsafe { CStr::from_ptr(out.fileSystemRepresentation().as_ptr()) };
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(
+        bytes.to_bytes().to_vec(),
+    )))
+}
+
+/// Restore `targets[k]` from the trash: the most recently trashed file that
+/// came from there. Never overwrites.
+#[cfg(target_os = "linux")]
 fn untrash_all(
     items: &[(usize, PathBuf)],
+    targets: &[PathBuf],
     progress: &AtomicUsize,
     cancel: &AtomicBool,
     res: &mut OpResult,
@@ -246,10 +280,10 @@ fn untrash_all(
             return;
         }
     };
-    let wanted: HashMap<&Path, usize> = items
+    let wanted: HashMap<&Path, usize> = targets
         .iter()
         .enumerate()
-        .map(|(k, (_, p))| (p.as_path(), k))
+        .map(|(k, p)| (p.as_path(), k))
         .collect();
     let mut found: Vec<Option<trash::TrashItem>> = vec![None; items.len()];
     for t in trashed {
@@ -262,7 +296,7 @@ fn untrash_all(
             found[k] = Some(t);
         }
     }
-    for ((i, path), t) in items.iter().zip(found) {
+    for (((i, _), path), t) in items.iter().zip(targets).zip(found) {
         if cancel.load(Ordering::Relaxed) {
             res.cancelled = true;
             break;
@@ -279,6 +313,35 @@ fn untrash_all(
                 res.done.push(*i);
                 res.new_paths.push(path.clone());
             }
+            Err(e) => res.errors.push(format!("{}: {e}", file_name(path))),
+        }
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Move each trashed file (`items[k].1`) back to `targets[k]`. Never
+/// overwrites.
+#[cfg(target_os = "macos")]
+fn untrash_all(
+    items: &[(usize, PathBuf)],
+    targets: &[PathBuf],
+    progress: &AtomicUsize,
+    cancel: &AtomicBool,
+    res: &mut OpResult,
+) {
+    for ((i, trashed), path) in items.iter().zip(targets) {
+        if cancel.load(Ordering::Relaxed) {
+            res.cancelled = true;
+            break;
+        }
+        match rename_noreplace(trashed, path) {
+            Ok(()) => {
+                res.done.push(*i);
+                res.new_paths.push(path.clone());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => res
+                .errors
+                .push(format!("{}: no longer in the trash", file_name(path))),
             Err(e) => res.errors.push(format!("{}: {e}", file_name(path))),
         }
         progress.fetch_add(1, Ordering::Relaxed);
@@ -358,31 +421,37 @@ fn rename_all(
     }
 }
 
+/// Raw `renameat` that fails with `EEXIST` instead of replacing `new`.
+fn renameat_excl(fd: i32, old: &CStr, new: &CStr) -> i32 {
+    // SAFETY: NUL-terminated names; `fd` is a directory fd or `AT_FDCWD`.
+    #[cfg(target_os = "linux")]
+    let r = unsafe { libc::renameat2(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_NOREPLACE) };
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    let r = unsafe { libc::renameatx_np(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_EXCL) };
+    r
+}
+
+/// Raw `rename` that fails with `EEXIST` instead of replacing `to`.
+fn rename_excl(from: &Path, to: &Path) -> io::Result<i32> {
+    Ok(renameat_excl(libc::AT_FDCWD, &cstr(from)?, &cstr(to)?))
+}
+
 /// `rename(from, to)` that fails instead of replacing an existing `to`.
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    let (s, d) = (cstr(from)?, cstr(to)?);
-    // SAFETY: valid NUL-terminated paths.
-    let r = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            s.as_ptr(),
-            libc::AT_FDCWD,
-            d.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
+    let err = match rename_excl(from, to)? {
+        0 => return Ok(()),
+        _ => io::Error::last_os_error(),
     };
-    if r == 0 {
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
     match err.raw_os_error() {
+        Some(libc::EEXIST) if is_case_change(from, to) => fs::rename(from, to),
         Some(libc::EEXIST) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "already exists",
         )),
         // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS).
-        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
-            if fs::symlink_metadata(to).is_ok() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
+            if fs::symlink_metadata(to).is_ok() && !is_case_change(from, to) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "already exists",
@@ -391,6 +460,30 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
             fs::rename(from, to)
         }
         _ => Err(err),
+    }
+}
+
+/// Whether `to` names the same file as `from` with a name differing only in
+/// case (case-insensitive filesystems, e.g. the macOS default), so renaming
+/// changes just the case. Distinct case-variant hard links on a
+/// case-sensitive filesystem are not told apart.
+pub fn is_case_change(from: &Path, to: &Path) -> bool {
+    let (Some(a), Some(b)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    if from.parent() != to.parent() || !names_differ_in_case(a, b) {
+        return false;
+    }
+    match (fs::symlink_metadata(from), fs::symlink_metadata(to)) {
+        (Ok(x), Ok(y)) => (x.dev(), x.ino()) == (y.dev(), y.ino()),
+        _ => false,
+    }
+}
+
+fn names_differ_in_case(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a != b && a.to_lowercase() == b.to_lowercase(),
+        _ => a != b && a.as_bytes().eq_ignore_ascii_case(b.as_bytes()),
     }
 }
 
@@ -404,43 +497,55 @@ fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
     if to.parent() != Some(parent) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_DIRECTORY;
     let dir = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .custom_flags(flags)
         .open(parent)?;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&dir);
     let (old, new) = (cstr(Path::new(old))?, cstr(Path::new(new))?);
-    // SAFETY: valid fd and NUL-terminated names.
-    let r = unsafe { libc::renameat2(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_NOREPLACE) };
-    if r == 0 {
+    if renameat_excl(fd, &old, &new) == 0 {
         return Ok(());
     }
     let err = io::Error::last_os_error();
+    // SAFETY: valid fd and NUL-terminated name; `st` is written by fstatat.
+    let stat_at = |name: &CStr| unsafe {
+        let mut st = std::mem::zeroed::<libc::stat>();
+        (libc::fstatat(fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0)
+            .then_some((st.st_dev, st.st_ino))
+    };
+    let case_change = || {
+        names_differ_in_case(from.file_name().unwrap(), to.file_name().unwrap())
+            && stat_at(&old).is_some()
+            && stat_at(&old) == stat_at(&new)
+    };
+    let plain_rename = || {
+        // SAFETY: as above.
+        if unsafe { libc::renameat(fd, old.as_ptr(), fd, new.as_ptr()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
     match err.raw_os_error() {
+        Some(libc::EEXIST) | Some(libc::ENOTEMPTY) if case_change() => plain_rename(),
         Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "already exists",
         )),
         // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS). A plain
         // rename can only replace an empty directory, not a file.
-        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
-            // SAFETY: as above; `st` is written by fstatat.
-            let exists = unsafe {
-                let mut st = std::mem::zeroed::<libc::stat>();
-                libc::fstatat(fd, new.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0
-            };
-            if exists {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
+            if stat_at(&new).is_some() && !case_change() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "already exists",
                 ));
             }
-            // SAFETY: as above.
-            if unsafe { libc::renameat(fd, old.as_ptr(), fd, new.as_ptr()) } == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
+            plain_rename()
         }
         _ => Err(err),
     }
@@ -490,21 +595,10 @@ pub fn move_file(src: &Path, dir: &Path) -> io::Result<PathBuf> {
     if dest == src {
         return Err(io::Error::other("source and destination are the same"));
     }
-    let (s, d) = (cstr(src)?, cstr(&dest)?);
-    // SAFETY: valid NUL-terminated paths.
-    let r = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            s.as_ptr(),
-            libc::AT_FDCWD,
-            d.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
+    let err = match rename_excl(src, &dest)? {
+        0 => return Ok(dest),
+        _ => io::Error::last_os_error(),
     };
-    if r == 0 {
-        return Ok(dest);
-    }
-    let err = io::Error::last_os_error();
     match err.raw_os_error() {
         Some(libc::EEXIST) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -512,7 +606,7 @@ pub fn move_file(src: &Path, dir: &Path) -> io::Result<PathBuf> {
         )),
         Some(libc::EXDEV) => copy_then_remove(src, &dest).map(|()| dest),
         // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS).
-        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
             if fs::symlink_metadata(&dest).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -665,6 +759,35 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(d.join("dst/b.jpg")).unwrap(), b"old");
         assert!(copy_file(&d.join("a.jpg"), &d).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn case_only_renames() {
+        let d = std::env::temp_dir().join(format!("pxlv-case-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("dir")).unwrap();
+        fs::write(d.join("a.jpg"), b"a").unwrap();
+        let names = || {
+            let mut v: Vec<String> = fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+
+        rename_noreplace(&d.join("a.jpg"), &d.join("A.jpg")).unwrap();
+        rename_dir(&d.join("dir"), &d.join("Dir")).unwrap();
+        assert_eq!(names(), ["A.jpg", "Dir"]);
+
+        // A different file whose name differs only in case (case-sensitive
+        // filesystems) is never replaced.
+        if fs::File::create_new(d.join("a.jpg")).is_ok() {
+            let e = rename_noreplace(&d.join("a.jpg"), &d.join("A.jpg")).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(d.join("A.jpg")).unwrap(), b"a");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

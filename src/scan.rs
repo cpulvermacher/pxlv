@@ -160,7 +160,7 @@ impl DirFd {
         }
     }
 
-    /// Read all entries with `getdents64`. Calls `f(name, kind)` for each
+    /// Read all entries with `getdents64` (macOS: `readdir`). Calls `f(name, kind)` for each
     /// entry except `.` and `..`. Symlinks and `DT_UNKNOWN` are resolved with
     /// `fstatat` (following links) so that links to images/directories work.
     pub fn read(&self, mut f: impl FnMut(&[u8], Kind)) -> std::io::Result<()> {
@@ -171,6 +171,7 @@ impl DirFd {
     }
 
     /// Like `read`, but stops as soon as `f` returns false.
+    #[cfg(target_os = "linux")]
     pub fn read_while(&self, mut f: impl FnMut(&[u8], Kind) -> bool) -> std::io::Result<()> {
         // 1 MiB buffer: ~25k entries per syscall.
         const BUF: usize = 1 << 20;
@@ -200,21 +201,65 @@ impl DirFd {
                 let name_ptr = unsafe { bytes.as_ptr().add(off + 19) as *const libc::c_char };
                 let name = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
                 off += reclen;
-                if name == b"." || name == b".." {
-                    continue;
-                }
-                let kind = match d_type {
-                    libc::DT_REG => Kind::File,
-                    libc::DT_DIR => Kind::Dir,
-                    libc::DT_LNK | libc::DT_UNKNOWN => self.kind_of(name),
-                    _ => Kind::Other,
-                };
-                if !f(name, kind) {
+                if let Some(kind) = self.classify(name, d_type)
+                    && !f(name, kind)
+                {
                     return Ok(());
                 }
             }
         }
         Ok(())
+    }
+
+    /// Like `read`, but stops as soon as `f` returns false. `readdir` on a
+    /// duplicate of the fd (`closedir` closes it).
+    #[cfg(target_os = "macos")]
+    pub fn read_while(&self, mut f: impl FnMut(&[u8], Kind) -> bool) -> std::io::Result<()> {
+        // SAFETY: plain libc calls; `dir` owns the duplicated fd.
+        unsafe {
+            let fd = libc::dup(self.0);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let dir = libc::fdopendir(fd);
+            if dir.is_null() {
+                let e = std::io::Error::last_os_error();
+                libc::close(fd);
+                return Err(e);
+            }
+            libc::rewinddir(dir);
+            let res = loop {
+                *libc::__error() = 0;
+                let ent = libc::readdir(dir);
+                if ent.is_null() {
+                    break match *libc::__error() {
+                        0 => Ok(()),
+                        e => Err(std::io::Error::from_raw_os_error(e)),
+                    };
+                }
+                let name = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes();
+                if let Some(kind) = self.classify(name, (*ent).d_type)
+                    && !f(name, kind)
+                {
+                    break Ok(());
+                }
+            };
+            libc::closedir(dir);
+            res
+        }
+    }
+
+    /// Kind of a directory entry, `None` for `.` and `..`.
+    fn classify(&self, name: &[u8], d_type: u8) -> Option<Kind> {
+        if name == b"." || name == b".." {
+            return None;
+        }
+        Some(match d_type {
+            libc::DT_REG => Kind::File,
+            libc::DT_DIR => Kind::Dir,
+            libc::DT_LNK | libc::DT_UNKNOWN => self.kind_of(name),
+            _ => Kind::Other,
+        })
     }
 }
 

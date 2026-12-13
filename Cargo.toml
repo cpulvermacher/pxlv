@@ -29,7 +29,7 @@ assets = [
 [dependencies]
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "persistence", "system_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "persistence", "system_fonts"] }
 egui = { version = "0.37.0", default-features = false }
 fast_image_resize = "6.2.0"
 image = { version = "0.25.10", default-features = false, features = ["avif-native", "bmp", "gif", "jpeg", "png", "tiff", "webp"] }
@@ -42,12 +42,18 @@ png = "0.18.1"
 rayon = "1.12.0"
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
-trash = "5.4.0"
 turbojpeg = "1.5.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["wayland", "x11"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 x11rb = { version = "0.13", features = ["xinput"] }
+trash = "5.4.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [profile.release]
 lto = "thin"

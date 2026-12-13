@@ -1,6 +1,7 @@
 mod app;
 mod decode;
 mod fileops;
+#[cfg(target_os = "linux")]
 mod gestures;
 mod grid;
 mod help;
@@ -105,6 +106,12 @@ fn main() -> eframe::Result {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("/"));
+    // Started from Finder: the working directory is `/`.
+    #[cfg(target_os = "macos")]
+    let start = match dirs::home_dir() {
+        Some(h) if args.is_empty() && start == std::path::Path::new("/") => h,
+        _ => start,
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

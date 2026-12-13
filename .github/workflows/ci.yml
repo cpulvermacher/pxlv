@@ -73,3 +73,35 @@ jobs:
       # release build is done by the release workflow.
       - name: Test
         run: cargo test --locked
+
+  check-macos:
+    name: clippy, test (macOS)
+    if: github.event_name != 'schedule'
+    runs-on: macos-15
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install system libraries
+        run: |
+          brew install meson ninja pkgconf
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c clippy
+
+      # Static libdav1d, as in the release build.
+      - name: Build dav1d
+        run: |
+          .github/workflows/build-dav1d.sh "$RUNNER_TEMP/dav1d"
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: dev-profile-3
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
