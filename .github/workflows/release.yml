@@ -79,7 +79,7 @@ jobs:
           mkdir -p dist
           name="pxlv-$VERSION-x86_64-linux"
           mkdir "$name"
-          cp target/release/pxlv README.md "$name/"
+          cp target/release/pxlv README.md LICENSE "$name/"
           strip "$name/pxlv"
           tar -czf "dist/$name.tar.gz" "$name"
 

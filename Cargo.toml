@@ -1,15 +1,20 @@
 [package]
 name = "pxlv"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2024"
 rust-version = "1.95"
-description = "Fast image viewer for directory trees and directories with millions of files"
+description = "Fast image viewer for directory trees (for Wayland and X11)"
 repository = "https://github.com/cpulvermacher/pxlv"
 readme = "README.md"
+license = "MIT"
+keywords = ["image-viewer", "thumbnails", "egui", "wayland", "x11"]
+categories = ["multimedia::images"]
+exclude = ["/.github", "/CLAUDE.md"]
 
 [package.metadata.deb]
 maintainer = "cpulvermacher <cpulvermacher@users.noreply.github.com>"
 section = "graphics"
+license-file = ["LICENSE", "0"]
 extended-description = """\
 Image viewer with a folder tree, a virtualized thumbnail grid and a single \
 image or scrollable stream view. Shares the freedesktop thumbnail cache with \

@@ -1,7 +1,8 @@
 # pxlv
 
-A fast image viewer for Wayland and X11 (Rust, winit + wgpu) for directory trees with support for JPEG, PNG,
-WebP, AVIF, animated GIF, BMP, TIFF and EXIF orientation info.
+A fast image viewer for directory trees with support for JPEG, PNG, WebP, AVIF,
+animated GIF, BMP, TIFF and EXIF orientation info. It supports both Wayland
+and X11 (Rust, winit + wgpu).
 
 Layout is Geeqie-style: a folder tree and a thumbnail grid on the left, and the
 image on the right. The image area shows either a single image or a scrollable
@@ -112,4 +113,9 @@ bundled libjpeg-turbo (the `turbojpeg` crate needs libjpeg-turbo 3.x). On Debian
     sudo apt install pkg-config libdav1d-dev cmake make nasm g++
     cargo build --release
     ./target/release/pxlv [DIR | FILE]
+
+With the same dependencies installed, the latest release can also be built and
+installed from crates.io:
+
+    cargo install pxlv --locked
 
