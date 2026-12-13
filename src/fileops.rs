@@ -43,6 +43,12 @@ pub enum OpKind {
     /// Undo of a trash: restore the most recently trashed file of each item's
     /// original path from the trash. Never overwrites.
     Untrash,
+    /// Rename a directory (the single item) to this path in the same parent.
+    /// Never overwrites. `undo` marks the undo of an earlier directory rename.
+    RenameDir {
+        to: PathBuf,
+        undo: bool,
+    },
 }
 
 impl OpKind {
@@ -52,7 +58,8 @@ impl OpKind {
             OpKind::Delete => "Deleting",
             OpKind::Move(_) => "Moving",
             OpKind::Copy(_) => "Copying",
-            OpKind::Rename(_) => "Renaming",
+            OpKind::Rename(_) | OpKind::RenameDir { undo: false, .. } => "Renaming",
+            OpKind::RenameDir { undo: true, .. } => "Undoing",
             OpKind::Restore(_) | OpKind::Untrash | OpKind::UndoCopy => "Undoing",
         }
     }
@@ -152,6 +159,20 @@ fn run(
             untrash_all(&items, progress, cancel, &mut res);
             return res;
         }
+        OpKind::RenameDir { to, .. } => {
+            for (i, from) in &items {
+                match rename_dir(from, to) {
+                    Ok(()) => {
+                        res.done.push(*i);
+                        res.new_paths.push(to.clone());
+                        res.undo.push((from.clone(), to.clone()));
+                    }
+                    Err(e) => res.errors.push(format!("{}: {e}", file_name(from))),
+                }
+                progress.fetch_add(1, Ordering::Relaxed);
+            }
+            return res;
+        }
         _ => {}
     }
     for (k, (i, path)) in items.into_iter().enumerate() {
@@ -191,7 +212,7 @@ fn run(
                     _ => Err(format!("cannot move back to {}", target.display())),
                 }
             }
-            OpKind::Rename(_) | OpKind::Untrash => unreachable!(),
+            OpKind::Rename(_) | OpKind::Untrash | OpKind::RenameDir { .. } => unreachable!(),
         };
         match r {
             Ok(()) => res.done.push(i),
@@ -373,6 +394,58 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Rename `from` to `to` within the same parent, relative to one handle on
+/// the parent so both names resolve in the same directory. Never overwrites.
+fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
+    let (Some(parent), Some(old), Some(new)) = (from.parent(), from.file_name(), to.file_name())
+    else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    if to.parent() != Some(parent) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(parent)?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+    let (old, new) = (cstr(Path::new(old))?, cstr(Path::new(new))?);
+    // SAFETY: valid fd and NUL-terminated names.
+    let r = unsafe { libc::renameat2(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "already exists",
+        )),
+        // Filesystem without RENAME_NOREPLACE support (some FUSE/NFS). A plain
+        // rename can only replace an empty directory, not a file.
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            // SAFETY: as above; `st` is written by fstatat.
+            let exists = unsafe {
+                let mut st = std::mem::zeroed::<libc::stat>();
+                libc::fstatat(fd, new.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0
+            };
+            if exists {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "already exists",
+                ));
+            }
+            // SAFETY: as above.
+            if unsafe { libc::renameat(fd, old.as_ptr(), fd, new.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        _ => Err(err),
+    }
+}
+
 /// New file name for `path` from a batch-rename `template`: `{name}` is the
 /// current name without its extension, `{ext}` the extension including the
 /// dot (empty if there is none).
@@ -542,6 +615,27 @@ mod tests {
         assert!(d.join("b.jpg").exists());
 
         assert!(move_file(&d.join("dst/a.jpg"), &d.join("dst")).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_dir_never_overwrites() {
+        let d = std::env::temp_dir().join(format!("pxlv-renamedir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("a/x")).unwrap();
+        fs::create_dir_all(d.join("empty")).unwrap();
+        fs::write(d.join("file"), b"keep").unwrap();
+
+        for taken in ["empty", "file"] {
+            let e = rename_dir(&d.join("a"), &d.join(taken)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert!(d.join("empty").is_dir());
+        assert_eq!(fs::read(d.join("file")).unwrap(), b"keep");
+        assert!(rename_dir(&d.join("a"), &d.join("empty/b")).is_err());
+
+        rename_dir(&d.join("a"), &d.join("b")).unwrap();
+        assert!(d.join("b/x").is_dir() && !d.join("a").exists());
         let _ = fs::remove_dir_all(&d);
     }
 

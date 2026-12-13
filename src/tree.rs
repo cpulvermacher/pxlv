@@ -106,6 +106,8 @@ pub struct TreeOut {
     pub clicked: Option<PathBuf>,
     /// Files dropped onto a directory.
     pub dropped: Option<(PathBuf, Arc<DragFiles>)>,
+    /// "Rename folder…" chosen in a row's context menu.
+    pub rename: Option<PathBuf>,
 }
 
 struct Node {
@@ -342,6 +344,7 @@ impl DirTree {
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         let mut clicked = None;
         let mut dropped = None;
+        let mut rename = None;
         let mut toggle = None;
         let mut expand = None;
         let mut sa = egui::ScrollArea::both()
@@ -437,6 +440,14 @@ impl DirTree {
                 if let Some(p) = resp.dnd_release_payload::<DragFiles>() {
                     dropped = Some((n.path.clone(), p));
                 }
+                if n.path.parent().is_some() {
+                    resp.context_menu(|ui| {
+                        if ui.button("Rename folder…").clicked() {
+                            rename = Some(n.path.clone());
+                            ui.close();
+                        }
+                    });
+                }
                 if resp.clicked() {
                     let on_arrow = resp
                         .interact_pointer_pos()
@@ -467,6 +478,10 @@ impl DirTree {
             self.selected = Some(p.clone());
             self.clicked = Some(p.clone());
         }
-        TreeOut { clicked, dropped }
+        TreeOut {
+            clicked,
+            dropped,
+            rename,
+        }
     }
 }
