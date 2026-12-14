@@ -1,8 +1,8 @@
 # pxlv
 
 A fast image viewer for directory trees with support for JPEG, PNG, WebP, AVIF,
-animated GIF, BMP, TIFF and EXIF orientation info. It supports both Wayland
-and X11, and macOS on Apple Silicon (Rust, winit + wgpu).
+animated GIF, BMP, TIFF and EXIF orientation info. It runs on Linux (Wayland
+and X11) and macOS, and is written in Rust with winit and wgpu.
 
 ![pxlv in recursive mode](docs/screenshot.png)
 
@@ -129,7 +129,7 @@ installed from crates.io:
 
     cargo install pxlv --locked
 
-On macOS (Apple Silicon), release downloads contain `pxlv.app`; it is not
+Release downloads for macOS (Apple Silicon) contain `pxlv.app`; it is not
 notarized, so remove the quarantine flag after a browser download
 (`xattr -dr com.apple.quarantine pxlv.app`). To build, with Homebrew:
 

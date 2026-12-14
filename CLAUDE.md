@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-pxlv: a Linux and macOS image viewer (Rust, eframe/egui on winit + wgpu, X11, Wayland, macOS on Apple Silicon) similar to geeqie with a focus on performance and image format support. See README.md for layout, user-facing features and key bindings.
+pxlv: a Linux and macOS image viewer (Rust, eframe/egui on winit + wgpu, X11, Wayland, macOS) similar to geeqie with a focus on performance and image format support. See README.md for layout, user-facing features and key bindings.
 
 **Performance with huge directories (1M+ files in one dir) is the top priority.** Every change should keep per-frame UI cost independent of directory size and avoid per-file syscalls/allocations on the hot path.
 
@@ -30,7 +30,7 @@ Tests: unit tests live next to the code. `src/app/tests.rs` drives the whole `Ap
 
 Headless GUI testing (no display available): `Xvfb :99 &`, `DISPLAY=:99`, drive with `xdotool` (call `xdotool windowfocus --sync <wid>` first, otherwise key events are not delivered), screenshot with `import -window root`. Set `XDG_CACHE_HOME` / `XDG_DATA_HOME` to scratch dirs so tests don't touch the real thumbnail cache or trash.
 
-macOS: platform code is behind `cfg(target_os = ...)`: `scan::DirFd::read_while` (`readdir` instead of `getdents64`), `fileops::renameat_excl` (`renameatx_np(RENAME_EXCL)`, also used by `rename_dir`), `fileops::trash_file`/`untrash_all` (NSFileManager; the undo record keeps the trashed path and undo renames it back), `pool::lower_priority` (utility QoS), `thumbs::cache_base`. `gestures.rs` is Linux-only (winit reports pinch on macOS). CI checks both (`check-macos`, macos-15); release builds `pxlv.app` with a static libdav1d (`.github/workflows/build-dav1d.sh`: pinned release tarball, sha256-checked, meson/ninja; `dav1d-update.yml` opens an issue weekly when a newer release exists), ad-hoc signed, not notarized. Clippy for macOS can be checked from Linux: `rustup target add aarch64-apple-darwin`, then `TURBOJPEG_SOURCE=explicit TURBOJPEG_LIB_DIR=/tmp TURBOJPEG_INCLUDE_DIR=/tmp SYSTEM_DEPS_DAV1D_NO_PKG_CONFIG=1 SYSTEM_DEPS_DAV1D_LIB=dav1d cargo clippy --target aarch64-apple-darwin --all-targets`.
+macOS: platform code is behind `cfg(target_os = ...)`: `scan::DirFd::read_while` (`readdir` instead of `getdents64`), `fileops::renameat_excl` (`renameatx_np(RENAME_EXCL)`, also used by `rename_dir`), `fileops::trash_file`/`untrash_all` (NSFileManager; the undo record keeps the trashed path and undo renames it back), `pool::lower_priority` (utility QoS), `thumbs::cache_base`. `gestures.rs` is Linux-only (winit reports pinch on macOS). CI checks both Linux and macOS (`check-macos`, macos-15); release builds `pxlv.app` (Apple Silicon only; Intel is untested) with a static libdav1d (`.github/workflows/build-dav1d.sh`: pinned release tarball, sha256-checked, meson/ninja; `dav1d-update.yml` opens an issue weekly when a newer release exists), ad-hoc signed, not notarized. Clippy for macOS can be checked from Linux: `rustup target add aarch64-apple-darwin`, then `TURBOJPEG_SOURCE=explicit TURBOJPEG_LIB_DIR=/tmp TURBOJPEG_INCLUDE_DIR=/tmp SYSTEM_DEPS_DAV1D_NO_PKG_CONFIG=1 SYSTEM_DEPS_DAV1D_LIB=dav1d cargo clippy --target aarch64-apple-darwin --all-targets`.
 
 ## Architecture
 
