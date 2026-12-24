@@ -33,6 +33,8 @@ pub struct ViewerState {
     pub anchor: usize,
     /// ...and how far (points) its top edge is above the view's top edge.
     pub offset: f32,
+    /// Clicks don't change the image (they close a menu).
+    pub ignore_clicks: bool,
     /// Requested stream navigation (+1 = forward, -1 = back), consumed in `ui`.
     pub pending_step: i32,
     /// Requested scroll in points (keyboard), consumed in `ui`.
@@ -109,6 +111,7 @@ impl Default for ViewerState {
             held: None,
             anchor: 0,
             offset: 0.0,
+            ignore_clicks: false,
             pending_step: 0,
             pending_scroll: 0.0,
             zoom_request: None,
@@ -270,7 +273,7 @@ impl ViewerState {
         }
         // Single mode: a click (not a drag) advances to the next image, a
         // right click goes back.
-        if self.mode == Mode::Single && out.select.is_none() {
+        if self.mode == Mode::Single && out.select.is_none() && !self.ignore_clicks {
             if resp.clicked() {
                 self.change_image(1, sel, listing.len(), &mut out);
             } else if resp.secondary_clicked() {
