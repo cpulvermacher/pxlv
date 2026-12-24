@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [0.16.0] (pre-release)
 - Menu bar (Files, View, Order, Go) with two-key shortcuts, e.g. `F` `M` to move files; see `?`
 - Changed keys: `F` opens the Files menu (fullscreen: Enter, F11); S, R, D, Ctrl+M, Ctrl+C, Ctrl+R and Ctrl+Shift+R moved into the menus
 - New keys for hidden files, preview, reverse order, recent folders and the path field (Ctrl+L)
