@@ -21,56 +21,65 @@ manager), delete permanently (with confirmation), and move to another folder
 tree). Folders can be renamed from the tree. Operations work on the selected files, or on the current file if nothing is
 selected. 
 
-On macOS, Ctrl in the key bindings below is Cmd, trashed files go to the
+On macOS, Ctrl in the key bindings below is Cmd (except Ctrl+Space), trashed files go to the
 Finder trash (undo with Cmd+Z, but not "Put Back" in Finder), and thumbnails
 are cached in `~/Library/Caches/pxlv/thumbnails` unless `$XDG_CACHE_HOME` is
 set.
 
 ## Keys
 
-The zoom dropdown in the toolbar shows the current fit mode (Fit, Fit enlarge,
-Fit width) or zoom level, and can also switch it.
+Commands are grouped in four menus: **F**iles, **V**iew, **O**rder and **G**o.
+Press the underlined letter, then the key shown next to the entry; for example,
+`F` `M` moves files. The menus also work with the mouse, and in fullscreen they
+open over the image. Esc or any key that isn't listed closes a menu. Common
+commands also have a direct key.
 
-Ctrl+, opens the settings: thumbnail size, and Preview. With Preview off (the
-default), the previous image stays on screen until the next one is fully
-decoded; with it on, the thumbnail is shown scaled up (blurry) until then.
-
+| Menu | Direct | Action |
+| --- | --- | --- |
+| `F` `M` | | move to folder… (creates the folder if it's missing) |
+| `F` `C` | | copy to folder… (same dialog; never overwrites, keeps timestamps) |
+| `F` `R` | | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |
+| `F` `Shift+R` | | rename the current folder (other folders: right-click in the tree) |
+| `F` `T` | `Del` | move to trash |
+| `F` `D` | `Shift+Del` | delete permanently (asks first) |
+| `F` `U` | `Ctrl+Z` | undo the last move, copy (copies go to the trash), trash or rename |
+| `V` `S` | | stream mode (Space / Shift+Space step image by image) |
+| `V` `R` | | recursive mode (grid and viewer include all subfolders) |
+| `V` `H` | | hidden files and folders |
+| `V` `P` | | preview: show the thumbnail scaled up (blurry) until an image is decoded; when off (the default), the previous image stays on screen |
+| `V` `F` | `Enter`, `F11` | fullscreen (also double-click a thumbnail); Esc to leave |
+| `O` `N` | | sort by name |
+| `O` `D` | | sort by date modified |
+| `O` `R` | | reverse the sort order |
+| `G` `P` | `Alt+Up` | parent folder |
+| `G` `R` | | recent folders (those that contained images; also ▾ next to the path) |
+| `G` `L` | `Ctrl+L` | edit the path |
 
 | Key | Action |
 | --- | --- |
-| Right / Space, Left / Backspace | next / previous image |
-| F1 / F2 | previous / next image |
+| Right / Space / F2 | next image |
+| Left / Backspace / F1 | previous image |
 | Click / right-click on the image | next / previous image (single mode; drag to pan) |
 | Up / Down, PgUp / PgDn | move by grid row / page (single mode) |
 | Home / End | first / last image |
 | Mouse wheel over image | next / previous (single mode), scroll (stream) |
-| Ctrl+wheel, touchpad pinch, `+` / `-` | zoom; drag to pan |
 | `Z` | fit to window (never above 100 %); press again to also enlarge small images, again to go back |
 | `1` | 100 % |
-| `S` | toggle stream mode (Space / Shift+Space step image by image) |
 | `W` | fit to width; wheel / Space scroll through tall images before moving to the next |
-| `R` | toggle recursive mode (grid and viewer include all subfolders) |
-| `F`, F11, Enter, double-click a thumbnail | fullscreen; Esc to leave |
-| Alt+Up | parent folder |
-| ▾ next to the path | recent folders (those that contained images) |
-| F5 | rescan |
-| Ctrl+Q | quit |
-| `D` | toggle sort by name / date (also in the toolbar, with Asc/Desc) |
+| `+`, `=` | zoom in (also Ctrl+wheel, touchpad pinch; drag to pan) |
+| `-` | zoom out |
 | Ctrl+click, Shift+click | select multiple files / a range |
 | Shift+arrows / PgUp / PgDn / Home / End | extend the selection from the anchor |
-| Ctrl+arrows, Ctrl+Space | move without changing the selection, toggle the current file |
-| Ctrl+A, Esc | select all / clear selection |
-| Delete | move to trash |
-| Shift+Delete | delete permanently (asks first) |
-| Ctrl+M | move to folder… (creates the folder if it's missing) |
-| Ctrl+C | copy to folder… (same dialog; never overwrites, keeps timestamps) |
-| Ctrl+R | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |
+| Ctrl+arrows | move without changing the selection |
+| `Ctrl+Space` | select / unselect the current file |
+| `Ctrl+A` | select all |
+| `Esc` | close the menu, clear the selection, or leave fullscreen |
 | Drag thumbnails onto a tree folder | move there |
-| Ctrl+Shift+R, right-click a tree folder | rename the current / that folder |
-| Ctrl+Z | undo the last move, copy (copies go to the trash), trash or rename |
-| `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
-| Ctrl+, | settings (thumbnail size, preview) |
 | Right-click in grid | file operations menu |
+| `F5` | rescan |
+| `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
+| `Ctrl+,` | settings (thumbnail size, preview) |
+| `Ctrl+Q` | quit |
 
 ## File operations
 

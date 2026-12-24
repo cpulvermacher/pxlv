@@ -1,4 +1,5 @@
 mod app;
+mod commands;
 mod decode;
 mod fileops;
 #[cfg(target_os = "linux")]

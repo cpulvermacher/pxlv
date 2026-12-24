@@ -1,5 +1,11 @@
 # Change Log
 
+## [Unreleased]
+- Menu bar (Files, View, Order, Go) with two-key shortcuts, e.g. `F` `M` to move files; see `?`
+- Changed keys: `F` opens the Files menu (fullscreen: Enter, F11); S, R, D, Ctrl+M, Ctrl+C, Ctrl+R and Ctrl+Shift+R moved into the menus
+- New keys for hidden files, preview, reverse order, recent folders and the path field (Ctrl+L)
+- macOS: Ctrl+Space (not Cmd+Space) selects the current file
+
 ## [0.15.0]
 - macOS (Apple Silicon) support and release builds
 - Case-only renames on case-insensitive filesystems

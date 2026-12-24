@@ -98,6 +98,12 @@ fn press_mod(h: &mut Harness<'_, App>, m: Modifiers, key: Key) {
     h.step();
 }
 
+/// A menu letter, then the key of an entry.
+fn menu(h: &mut Harness<'_, App>, letter: Key, key: Key) {
+    press(h, letter);
+    press(h, key);
+}
+
 fn type_text(h: &mut Harness<'_, App>, text: &str) {
     h.event(egui::Event::Text(text.to_owned()));
 }
@@ -190,7 +196,7 @@ fn selection_keys() {
     assert!(h.state().marks.is_empty());
     // Ctrl+arrow moves without selecting, Ctrl+Space toggles.
     press_mod(&mut h, Modifiers::COMMAND, Key::ArrowRight);
-    press_mod(&mut h, Modifiers::COMMAND, Key::Space);
+    press_mod(&mut h, Modifiers::CTRL | Modifiers::COMMAND, Key::Space);
     let m: Vec<usize> = h.state().marks.iter().collect();
     assert_eq!(m, [2]);
 }
@@ -199,19 +205,19 @@ fn selection_keys() {
 fn view_and_listing_toggles() {
     let f = Fixture::new("toggles");
     let mut h = f.harness(f.dir(), Settings::default());
-    press(&mut h, Key::S);
+    menu(&mut h, Key::V, Key::S);
     assert!(h.state().viewer.mode == Mode::Stream);
-    press(&mut h, Key::S);
+    menu(&mut h, Key::V, Key::S);
     assert!(h.state().viewer.mode == Mode::Single);
     press(&mut h, Key::W);
     assert!(h.state().viewer.fit_width);
-    press(&mut h, Key::D);
+    menu(&mut h, Key::O, Key::D);
     assert!(h.state().sort.key == SortKey::Date);
     wait(&mut h, "date sort scan", |a| a.scan.is_none());
-    press(&mut h, Key::D);
+    menu(&mut h, Key::O, Key::N);
     assert!(h.state().sort.key == SortKey::Name);
     // Recursive: the subfolder's image joins the listing.
-    press(&mut h, Key::R);
+    menu(&mut h, Key::V, Key::R);
     wait(&mut h, "recursive scan", |a| a.scan.is_none());
     assert_eq!(h.state().listing.len(), 6);
     assert!(names(h.state()).contains(&"f.jpg".to_string()));
@@ -239,7 +245,7 @@ fn help_dialog_blocks_app_keys() {
 fn rename_one_file() {
     let f = Fixture::new("rename");
     let mut h = f.harness(f.dir().join("b.jpg"), Settings::default());
-    press_mod(&mut h, Modifiers::COMMAND, Key::R);
+    menu(&mut h, Key::F, Key::R);
     assert!(matches!(h.state().dialog, Dialog::Rename { .. }));
     h.step(); // the name field takes focus with the stem selected
     type_text(&mut h, "renamed"); // replaces the selected stem
@@ -260,7 +266,7 @@ fn rename_with_template() {
     let f = Fixture::new("rename-tpl");
     let mut h = f.harness(f.dir(), Settings::default());
     press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
-    press_mod(&mut h, Modifiers::COMMAND, Key::R);
+    menu(&mut h, Key::F, Key::R);
     h.step();
     // Template preselected up to {ext}: replace it.
     type_text(&mut h, "x_{name}");
@@ -312,7 +318,7 @@ fn move_into_new_folder() {
     press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
     press(&mut h, Key::M); // plain M does nothing
     assert!(matches!(h.state().dialog, Dialog::None));
-    press_mod(&mut h, Modifiers::COMMAND, Key::M);
+    menu(&mut h, Key::F, Key::M);
     assert!(matches!(h.state().dialog, Dialog::Move { .. }));
     h.step(); // the folder field takes focus
     press_mod(&mut h, Modifiers::COMMAND, Key::A);
@@ -412,7 +418,8 @@ fn undo_rename_with_swapped_names() {
 fn rename_current_folder_and_undo() {
     let f = Fixture::new("rename-dir");
     let mut h = f.harness(f.dir().join("c.jpg"), Settings::default());
-    press_mod(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    press(&mut h, Key::F);
+    press_mod(&mut h, Modifiers::SHIFT, Key::R);
     assert!(matches!(h.state().dialog, Dialog::RenameDir { .. }));
     h.step(); // the whole name is selected
     type_text(&mut h, "pics");
@@ -520,9 +527,7 @@ fn copy_into_new_folder() {
     let mut h = f.harness(f.dir().join("a.jpg"), Settings::default());
     let target = f.root.join("copies");
     press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight); // a, b
-    // In the real app Ctrl+C arrives as a clipboard Copy event, not a key.
-    h.event(egui::Event::Copy);
-    h.step();
+    menu(&mut h, Key::F, Key::C);
     assert!(matches!(h.state().dialog, Dialog::Move { copy: true, .. }));
     h.step(); // the dialog is drawn; the folder field takes focus
     h.get_by_label("Copy 2 files");
@@ -552,7 +557,7 @@ fn copy_never_overwrites() {
     let target = f.root.join("t");
     std::fs::create_dir(&target).unwrap();
     std::fs::write(target.join("a.jpg"), b"keep").unwrap();
-    press_mod(&mut h, Modifiers::COMMAND, Key::C);
+    menu(&mut h, Key::F, Key::C);
     assert!(matches!(h.state().dialog, Dialog::Move { copy: true, .. }));
     let (items, id) = (h.state().targets(), h.state().listing.id);
     h.state_mut().dialog = Dialog::None;
@@ -604,10 +609,177 @@ fn status_bar_sizes() {
     assert_eq!((s.listing_id, s.total), (h.state().listing.id, all - b));
 
     // Recursive: the subfolder's image counts too.
-    press(&mut h, Key::R);
+    menu(&mut h, Key::V, Key::R);
     wait(&mut h, "recursive count", |a| {
         a.scan.is_none() && a.sizes.is_some()
     });
     let f_jpg = std::fs::metadata(f.dir().join("sub/f.jpg")).unwrap().len();
     assert_eq!(h.state().sizes.as_ref().unwrap().total, all - b + f_jpg);
+}
+
+fn open_menu(h: &Harness<'_, App>) -> Option<Menu> {
+    Menu::ALL
+        .into_iter()
+        .find(|m| Popup::is_id_open(&h.ctx, m.popup_id()))
+}
+
+#[test]
+fn menus_open_and_close_with_keys() {
+    let f = Fixture::new("menu-keys");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press(&mut h, Key::F);
+    assert_eq!(open_menu(&h), Some(Menu::Files));
+    h.step();
+    h.get_by_label("Move to folder…");
+    // Esc and unlisted keys close it without doing anything.
+    press(&mut h, Key::Escape);
+    assert_eq!(open_menu(&h), None);
+    press(&mut h, Key::F);
+    press(&mut h, Key::Z);
+    assert_eq!(open_menu(&h), None);
+    assert!(!h.state().viewer.fit_upscale);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    // A modifier key on its own keeps it open (Shift+R).
+    press(&mut h, Key::F);
+    press(&mut h, Key::ShiftLeft);
+    assert_eq!(open_menu(&h), Some(Menu::Files));
+    press_mod(&mut h, Modifiers::SHIFT, Key::R);
+    assert!(matches!(h.state().dialog, Dialog::RenameDir { .. }));
+    // No menus while a dialog is open.
+    press(&mut h, Key::V);
+    assert_eq!(open_menu(&h), None);
+}
+
+#[test]
+fn menu_keys_in_one_frame() {
+    let f = Fixture::new("menu-fast");
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.key_press(Key::O);
+    h.key_press(Key::R);
+    h.step();
+    assert!(h.state().sort.descending);
+    assert_eq!(open_menu(&h), None);
+    wait(&mut h, "reverse scan", |a| a.scan.is_none());
+    assert_eq!(names(h.state())[0], "e.jpg");
+}
+
+#[test]
+fn menu_direct_key_and_arrows() {
+    let f = Fixture::new("menu-arrows");
+    let mut h = f.harness(f.dir(), Settings::default());
+    // The direct key shown next to an entry works in the open menu too.
+    press(&mut h, Key::F);
+    press_mod(&mut h, Modifiers::SHIFT, Key::Delete);
+    assert!(matches!(h.state().dialog, Dialog::ConfirmDelete { .. }));
+    h.step();
+    press(&mut h, Key::Escape);
+    // Down, Down + Enter runs the second entry; the image cursor stays put.
+    press(&mut h, Key::V);
+    h.step();
+    press(&mut h, Key::ArrowDown);
+    h.step();
+    press(&mut h, Key::ArrowDown);
+    h.step();
+    press(&mut h, Key::Enter);
+    h.step();
+    assert!(h.state().recursive);
+    wait(&mut h, "recursive scan", |a| a.scan.is_none());
+    assert!(!h.state().fullscreen);
+    assert_eq!(h.state().selected, 0);
+    assert_eq!(open_menu(&h), None);
+    // Afterwards the app gets its keys back.
+    h.step();
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(h.state().selected, 1);
+}
+
+#[test]
+fn menus_with_the_mouse() {
+    let f = Fixture::new("menu-mouse");
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.get_by_label("View").click();
+    h.step();
+    h.step();
+    assert_eq!(open_menu(&h), Some(Menu::View));
+    h.get_by_label("Recursive (include subfolders)").click();
+    h.step();
+    wait(&mut h, "recursive scan", |a| a.scan.is_none());
+    assert_eq!(h.state().listing.len(), 6);
+    assert_eq!(open_menu(&h), None);
+    h.step();
+    h.get_by_label("Recursive"); // status bar
+}
+
+#[test]
+fn menus_in_fullscreen() {
+    let f = Fixture::new("menu-fullscreen");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press(&mut h, Key::Enter);
+    assert!(h.state().fullscreen);
+    press(&mut h, Key::V);
+    h.step();
+    h.get_by_label("Hidden files");
+    // Esc closes the menu first, then leaves fullscreen.
+    press(&mut h, Key::Escape);
+    assert!(h.state().fullscreen);
+    assert_eq!(open_menu(&h), None);
+    press(&mut h, Key::Escape);
+    assert!(!h.state().fullscreen);
+    menu(&mut h, Key::V, Key::F);
+    assert!(h.state().fullscreen);
+    // The path field is in the toolbar, so this leaves fullscreen.
+    menu(&mut h, Key::G, Key::L);
+    assert!(!h.state().fullscreen);
+}
+
+#[test]
+fn edit_path_and_recent_folders() {
+    let f = Fixture::new("go");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press_mod(&mut h, Modifiers::COMMAND, Key::L);
+    h.step();
+    type_text(&mut h, &f.dir().join("sub").display().to_string());
+    h.step();
+    press(&mut h, Key::Enter);
+    let sub = f.dir().join("sub");
+    wait(&mut h, "sub", |a| a.dir == sub && a.scan.is_none());
+    menu(&mut h, Key::G, Key::R);
+    h.step();
+    assert!(Popup::is_id_open(&h.ctx, recent_popup_id()));
+    press(&mut h, Key::ArrowDown);
+    h.step();
+    press(&mut h, Key::Enter);
+    let dir = f.dir();
+    wait(&mut h, "recent", |a| a.dir == dir && a.scan.is_none());
+}
+
+#[test]
+fn click_outside_closes_menu_only() {
+    let f = Fixture::new("menu-click");
+    let mut h = f.harness(f.dir(), Settings::default());
+    let click = |h: &mut Harness<'_, App>| {
+        let pos = egui::pos2(900.0, 500.0);
+        h.hover_at(pos);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            h.step();
+        }
+    };
+    for fullscreen in [false, true] {
+        h.state_mut().fullscreen = fullscreen;
+        press(&mut h, Key::Home);
+        press(&mut h, Key::V);
+        h.step();
+        click(&mut h);
+        assert_eq!(open_menu(&h), None);
+        assert_eq!(h.state().selected, 0);
+        click(&mut h);
+        assert_eq!(h.state().selected, 1);
+    }
 }

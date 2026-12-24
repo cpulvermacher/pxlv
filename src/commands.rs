@@ -1,0 +1,431 @@
+//! All keyboard commands: what they are called and which keys run them. Key
+//! handling, menus, tooltips and the help dialog all read this table; a test
+//! checks the README against it.
+
+use egui::{Key, Modifiers};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    MoveTo,
+    CopyTo,
+    Rename,
+    RenameDir,
+    Trash,
+    Delete,
+    Undo,
+    Stream,
+    Recursive,
+    Hidden,
+    Preview,
+    Fullscreen,
+    SortName,
+    SortDate,
+    SortReverse,
+    Parent,
+    RecentDirs,
+    EditPath,
+    Rescan,
+    Fit,
+    FitWidth,
+    ZoomActual,
+    ZoomIn,
+    ZoomOut,
+    ToggleMark,
+    SelectAll,
+    Escape,
+    Help,
+    Settings,
+    Quit,
+}
+
+/// A menu opened by its letter; a second key then picks an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    Files,
+    View,
+    Order,
+    Go,
+}
+
+impl Menu {
+    pub const ALL: [Menu; 4] = [Menu::Files, Menu::View, Menu::Order, Menu::Go];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Menu::Files => "Files",
+            Menu::View => "View",
+            Menu::Order => "Order",
+            Menu::Go => "Go",
+        }
+    }
+
+    /// The first letter of the title (underlined in the menu bar).
+    pub fn key(self) -> Key {
+        match self {
+            Menu::Files => Key::F,
+            Menu::View => Key::V,
+            Menu::Order => Key::O,
+            Menu::Go => Key::G,
+        }
+    }
+
+    pub fn popup_id(self) -> egui::Id {
+        egui::Id::unique(("menu", self.title()))
+    }
+
+    pub fn commands(self) -> &'static [Command] {
+        SECTIONS
+            .iter()
+            .find(|s| s.menu == Some(self))
+            .map_or(&[], |s| s.commands)
+    }
+}
+
+type Shortcut = (Modifiers, Key);
+
+pub struct Command {
+    pub cmd: Cmd,
+    pub label: &'static str,
+    /// Key inside the menu.
+    pub menu_key: Option<Shortcut>,
+    /// Keys that work without opening a menu.
+    pub direct: &'static [Shortcut],
+}
+
+pub struct Section {
+    pub title: &'static str,
+    pub menu: Option<Menu>,
+    pub commands: &'static [Command],
+    /// Further (keys, action) lines for the help dialog: mouse actions and
+    /// cursor movement.
+    pub extra: &'static [(&'static str, &'static str)],
+}
+
+const NONE: Modifiers = Modifiers::NONE;
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const COMMAND: Modifiers = Modifiers::COMMAND;
+
+const fn entry(
+    cmd: Cmd,
+    label: &'static str,
+    key: Shortcut,
+    direct: &'static [Shortcut],
+) -> Command {
+    Command {
+        cmd,
+        label,
+        menu_key: Some(key),
+        direct,
+    }
+}
+
+const fn direct(cmd: Cmd, label: &'static str, direct: &'static [Shortcut]) -> Command {
+    Command {
+        cmd,
+        label,
+        menu_key: None,
+        direct,
+    }
+}
+
+pub const SECTIONS: &[Section] = &[
+    Section {
+        title: "Files",
+        menu: Some(Menu::Files),
+        commands: &[
+            entry(Cmd::MoveTo, "Move to folder…", (NONE, Key::M), &[]),
+            entry(Cmd::CopyTo, "Copy to folder…", (NONE, Key::C), &[]),
+            entry(Cmd::Rename, "Rename…", (NONE, Key::R), &[]),
+            entry(
+                Cmd::RenameDir,
+                "Rename current folder…",
+                (SHIFT, Key::R),
+                &[],
+            ),
+            entry(
+                Cmd::Trash,
+                "Move to trash",
+                (NONE, Key::T),
+                &[(NONE, Key::Delete)],
+            ),
+            entry(
+                Cmd::Delete,
+                "Delete permanently…",
+                (NONE, Key::D),
+                &[(SHIFT, Key::Delete)],
+            ),
+            entry(Cmd::Undo, "Undo", (NONE, Key::U), &[(COMMAND, Key::Z)]),
+        ],
+        extra: &[
+            ("Right-click in grid", "File operations menu"),
+            ("Right-click in tree", "Rename that folder"),
+            ("Drag thumbnails onto a folder", "Move there"),
+        ],
+    },
+    Section {
+        title: "View",
+        menu: Some(Menu::View),
+        commands: &[
+            entry(Cmd::Stream, "Stream of images", (NONE, Key::S), &[]),
+            entry(
+                Cmd::Recursive,
+                "Recursive (include subfolders)",
+                (NONE, Key::R),
+                &[],
+            ),
+            entry(Cmd::Hidden, "Hidden files", (NONE, Key::H), &[]),
+            entry(Cmd::Preview, "Preview while loading", (NONE, Key::P), &[]),
+            entry(
+                Cmd::Fullscreen,
+                "Fullscreen",
+                (NONE, Key::F),
+                &[(NONE, Key::Enter), (NONE, Key::F11)],
+            ),
+        ],
+        extra: &[("Double-click a thumbnail", "Fullscreen")],
+    },
+    Section {
+        title: "Order",
+        menu: Some(Menu::Order),
+        commands: &[
+            entry(Cmd::SortName, "By name", (NONE, Key::N), &[]),
+            entry(Cmd::SortDate, "By date modified", (NONE, Key::D), &[]),
+            entry(Cmd::SortReverse, "Reverse", (NONE, Key::R), &[]),
+        ],
+        extra: &[],
+    },
+    Section {
+        title: "Go",
+        menu: Some(Menu::Go),
+        commands: &[
+            entry(
+                Cmd::Parent,
+                "Parent folder",
+                (NONE, Key::P),
+                &[(Modifiers::ALT, Key::ArrowUp)],
+            ),
+            entry(Cmd::RecentDirs, "Recent folders…", (NONE, Key::R), &[]),
+            entry(
+                Cmd::EditPath,
+                "Edit path",
+                (NONE, Key::L),
+                &[(COMMAND, Key::L)],
+            ),
+        ],
+        extra: &[],
+    },
+    Section {
+        title: "Navigation",
+        menu: None,
+        commands: &[],
+        extra: &[
+            ("Right / Space / F2", "Next image"),
+            ("Left / Backspace / F1", "Previous image"),
+            (
+                "Click / right-click on image",
+                "Next / previous image (single mode)",
+            ),
+            (
+                "Up / Down, PgUp / PgDn",
+                "Move by grid row / page (single mode)",
+            ),
+            ("Home / End", "First / last image"),
+            (
+                "Mouse wheel over image",
+                "Next / previous (single mode), scroll (stream)",
+            ),
+            (
+                "Space / Shift+Space",
+                "Next / previous image in stream mode",
+            ),
+        ],
+    },
+    Section {
+        title: "Zoom",
+        menu: None,
+        commands: &[
+            direct(
+                Cmd::Fit,
+                "Fit; again: also enlarge small images",
+                &[(NONE, Key::Z)],
+            ),
+            direct(Cmd::ZoomActual, "100 %", &[(NONE, Key::Num1)]),
+            direct(
+                Cmd::FitWidth,
+                "Fit to width; wheel / Space scroll through tall images first",
+                &[(NONE, Key::W)],
+            ),
+            direct(
+                Cmd::ZoomIn,
+                "Zoom in",
+                &[(NONE, Key::Plus), (NONE, Key::Equals)],
+            ),
+            direct(Cmd::ZoomOut, "Zoom out", &[(NONE, Key::Minus)]),
+        ],
+        extra: &[("Ctrl+wheel, pinch", "Zoom; drag to pan")],
+    },
+    Section {
+        title: "Selection",
+        menu: None,
+        commands: &[
+            direct(
+                Cmd::ToggleMark,
+                "Select / unselect the current file",
+                // The real Ctrl key on macOS too: Cmd+Space is Spotlight.
+                &[(Modifiers::CTRL, Key::Space)],
+            ),
+            direct(Cmd::SelectAll, "Select all", &[(COMMAND, Key::A)]),
+            direct(
+                Cmd::Escape,
+                "Clear selection, leave fullscreen",
+                &[(NONE, Key::Escape)],
+            ),
+        ],
+        extra: &[
+            ("Ctrl+click, Shift+click", "Select multiple files / a range"),
+            (
+                "Shift+navigation keys",
+                "Extend the selection (arrows, PgUp / PgDn, Home / End)",
+            ),
+            ("Ctrl+arrows", "Move without changing the selection"),
+        ],
+    },
+    Section {
+        title: "Application",
+        menu: None,
+        commands: &[
+            direct(Cmd::Rescan, "Rescan", &[(NONE, Key::F5)]),
+            direct(
+                Cmd::Help,
+                "Show / hide this list",
+                &[(NONE, Key::Questionmark)],
+            ),
+            direct(Cmd::Settings, "Settings", &[(COMMAND, Key::Comma)]),
+            direct(Cmd::Quit, "Quit", &[(COMMAND, Key::Q)]),
+        ],
+        extra: &[],
+    },
+];
+
+const PRIMARY: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+
+pub fn all() -> impl Iterator<Item = &'static Command> {
+    SECTIONS.iter().flat_map(|s| s.commands)
+}
+
+pub fn get(cmd: Cmd) -> &'static Command {
+    all().find(|c| c.cmd == cmd).expect("every Cmd is listed")
+}
+
+/// The command `key` runs while `menu` is open: an entry's menu key or the
+/// direct key shown next to it.
+pub fn in_menu(menu: Menu, mods: Modifiers, key: Key) -> Option<Cmd> {
+    menu.commands()
+        .iter()
+        .find(|c| {
+            c.menu_key
+                .iter()
+                .chain(c.direct)
+                .any(|&(m, k)| k == key && mods.matches_exact(m))
+        })
+        .map(|c| c.cmd)
+}
+
+/// Extra lines are written with "Ctrl"; on macOS that is Cmd.
+pub fn localize(keys: &str) -> String {
+    keys.replace("Ctrl", PRIMARY)
+}
+
+pub fn shortcut_text(shortcut: Shortcut) -> String {
+    shortcut_text_with(shortcut, PRIMARY)
+}
+
+fn shortcut_text_with((mods, key): Shortcut, primary: &str) -> String {
+    let mut s = String::new();
+    if mods.command {
+        s.push_str(primary);
+        s.push('+');
+    }
+    if mods.ctrl {
+        s.push_str("Ctrl+");
+    }
+    if mods.alt {
+        s.push_str("Alt+");
+    }
+    if mods.shift {
+        s.push_str("Shift+");
+    }
+    s.push_str(match key {
+        Key::Delete => "Del",
+        Key::Escape => "Esc",
+        Key::Minus => "-",
+        Key::Plus | Key::Equals | Key::Comma | Key::Questionmark => key.symbol_or_name(),
+        _ => key.name(),
+    });
+    s
+}
+
+impl Command {
+    /// The first direct key, for menus and tooltips.
+    pub fn direct_text(&self) -> Option<String> {
+        self.direct.first().map(|&s| shortcut_text(s))
+    }
+
+    /// Menu letter and key, e.g. "F M".
+    pub fn sequence_text(&self, menu: Menu) -> Option<String> {
+        self.menu_key
+            .map(|k| format!("{} {}", menu.key().name(), shortcut_text(k)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_unique() {
+        let mut direct: Vec<Shortcut> = all().flat_map(|c| c.direct).copied().collect();
+        direct.extend(Menu::ALL.map(|m| (NONE, m.key())));
+        for (i, a) in direct.iter().enumerate() {
+            assert!(!direct[i + 1..].contains(a), "{a:?} is used twice");
+        }
+        for menu in Menu::ALL {
+            assert!(menu.title().starts_with(menu.key().name()));
+            for c in menu.commands() {
+                let (m, k) = c.menu_key.unwrap();
+                assert_eq!(in_menu(menu, m, k), Some(c.cmd));
+            }
+        }
+    }
+
+    #[test]
+    fn readme_lists_all_keys() {
+        let readme = include_str!("../README.md");
+        let rows: Vec<&str> = readme.lines().filter(|l| l.starts_with("| ")).collect();
+        for s in SECTIONS {
+            for c in s.commands {
+                let mut keys: Vec<String> = c
+                    .direct
+                    .iter()
+                    .map(|&d| format!("`{}`", shortcut_text_with(d, "Ctrl")))
+                    .collect();
+                if let (Some(menu), Some(k)) = (s.menu, c.menu_key) {
+                    keys.push(format!(
+                        "`{}` `{}`",
+                        menu.key().name(),
+                        shortcut_text_with(k, "Ctrl")
+                    ));
+                }
+                assert!(
+                    rows.iter().any(|r| keys.iter().all(|k| r.contains(k))),
+                    "README has no row with {keys:?} ({})",
+                    c.label
+                );
+            }
+        }
+    }
+}

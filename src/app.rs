@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use egui::{DragAndDrop, Key, Modifiers};
+use egui::{AtomExt as _, DragAndDrop, Key, Modifiers, Popup};
 
+use crate::commands::{self, Cmd, Menu};
 use crate::fileops::{self, DragFiles, OpJob, OpKind, OpResult};
 use crate::grid::{GridState, grid_ui};
 use crate::help;
@@ -120,6 +121,8 @@ pub struct App {
     next_id: u64,
     dir: PathBuf,
     path_edit: String,
+    /// Focus the path field in the next frame that shows the toolbar.
+    focus_path: bool,
     recursive: bool,
     show_hidden: bool,
     selected: usize,
@@ -270,6 +273,7 @@ impl App {
             next_id: 1,
             dir: dir.clone(),
             path_edit: String::new(),
+            focus_path: false,
             recursive: settings.recursive,
             show_hidden: settings.show_hidden,
             selected: 0,
@@ -1264,49 +1268,272 @@ impl App {
         self.select(i);
     }
 
+    /// Right-click menu of the grid: the Files menu plus selection.
     fn context_menu(&mut self, ui: &mut egui::Ui) {
-        let n = if self.marks.is_empty() {
-            1
-        } else {
-            self.marks.len()
-        };
-        let what = if n == 1 {
-            String::new()
-        } else {
-            format!(" {} files", fmt_n(n))
-        };
-        if ui.button(format!("Move{what} to…  (Ctrl+M)")).clicked() {
-            self.open_move_dialog(false);
-            ui.close();
-        }
-        if ui.button(format!("Copy{what} to…  (Ctrl+C)")).clicked() {
-            self.open_move_dialog(true);
-            ui.close();
-        }
-        if ui.button(format!("Rename{what}…  (Ctrl+R)")).clicked() {
-            self.open_rename_dialog();
-            ui.close();
-        }
-        if ui.button(format!("Move{what} to trash  (Del)")).clicked() {
-            self.trash_targets();
-            ui.close();
-        }
-        if ui
-            .button(format!("Delete{what} permanently…  (Shift+Del)"))
-            .clicked()
-        {
-            self.open_delete_dialog();
-            ui.close();
-        }
+        let mut run = self.menu_entries(ui, Menu::Files, true);
         ui.separator();
-        if ui.button("Select all  (Ctrl+A)").clicked() {
-            self.marks.select_all(self.listing.len());
+        for cmd in [Cmd::SelectAll, Cmd::Escape] {
+            if cmd == Cmd::Escape && self.marks.is_empty() {
+                continue;
+            }
+            let c = commands::get(cmd);
+            let label = match cmd {
+                Cmd::Escape => "Clear selection",
+                _ => c.label,
+            };
+            let button = egui::Button::new(label).shortcut_text(c.direct_text().unwrap());
+            if ui.add(button).clicked() {
+                run = Some(cmd);
+            }
+        }
+        if let Some(cmd) = run {
+            self.run(ui.ctx(), cmd);
             ui.close();
         }
-        if !self.marks.is_empty() && ui.button("Clear selection  (Esc)").clicked() {
-            self.marks.clear();
-            ui.close();
+    }
+
+    /// The entries of `menu`; returns the clicked one. `sequence` shows the
+    /// whole key sequence ("F M") instead of the key inside the menu.
+    fn menu_entries(&self, ui: &mut egui::Ui, menu: Menu, sequence: bool) -> Option<Cmd> {
+        let mut run = None;
+        let key_text = |c: &commands::Command| match (sequence, c.menu_key) {
+            (true, _) => c.sequence_text(menu).unwrap_or_default(),
+            (false, Some(k)) => commands::shortcut_text(k),
+            (false, None) => String::new(),
+        };
+        let row_h = ui.text_style_height(&egui::TextStyle::Button);
+        let chars = menu
+            .commands()
+            .iter()
+            .map(|c| key_text(c).len())
+            .max()
+            .unwrap_or(0);
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let key_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M')) * chars as f32 + 4.0;
+        let checks = menu
+            .commands()
+            .iter()
+            .any(|c| self.checked(c.cmd).is_some());
+        for c in menu.commands() {
+            let label = self.command_label(c);
+            let mut atoms = egui::Atoms::default();
+            if checks {
+                let on = self.checked(c.cmd) == Some(true);
+                atoms.push_right(
+                    egui::RichText::new(if on { "✔" } else { "" })
+                        .atom_size(egui::vec2(14.0, row_h)),
+                );
+            }
+            atoms.push_right(
+                egui::RichText::new(key_text(c))
+                    .monospace()
+                    .strong()
+                    .atom_size(egui::vec2(key_w, row_h))
+                    .atom_align(egui::Align2::LEFT_CENTER),
+            );
+            atoms.push_right(egui::Atom::from(label.clone()));
+            let button =
+                egui::Button::new(atoms).shortcut_text(c.direct_text().unwrap_or_default());
+            let enabled = self.enabled(c.cmd);
+            let r = ui.add_enabled(enabled, button);
+            r.widget_info(|| match self.checked(c.cmd) {
+                Some(on) => egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, &label),
+                None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label),
+            });
+            if r.clicked() {
+                run = Some(c.cmd);
+                ui.close(); // Enter doesn't close popups by itself
+            }
         }
+        run
+    }
+
+    /// The menu text, with the number of files if several are selected.
+    fn command_label(&self, c: &commands::Command) -> String {
+        if self.marks.len() > 1 {
+            let n = fmt_n(self.marks.len());
+            match c.cmd {
+                Cmd::MoveTo => return format!("Move {n} files to folder…"),
+                Cmd::CopyTo => return format!("Copy {n} files to folder…"),
+                Cmd::Rename => return format!("Rename {n} files…"),
+                Cmd::Trash => return format!("Move {n} files to trash"),
+                Cmd::Delete => return format!("Delete {n} files permanently…"),
+                _ => {}
+            }
+        }
+        c.label.to_string()
+    }
+
+    fn enabled(&self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::MoveTo | Cmd::CopyTo | Cmd::Rename | Cmd::Trash | Cmd::Delete => {
+                !self.listing.is_empty()
+            }
+            Cmd::Undo => self.undo.is_some() && self.op.is_none(),
+            Cmd::RenameDir | Cmd::Parent => self.dir.parent().is_some(),
+            Cmd::RecentDirs => self.recent_dirs.iter().any(|d| *d != self.dir),
+            _ => true,
+        }
+    }
+
+    /// State of commands that switch something on and off.
+    fn checked(&self, cmd: Cmd) -> Option<bool> {
+        Some(match cmd {
+            Cmd::Stream => self.viewer.mode == Mode::Stream,
+            Cmd::Recursive => self.recursive,
+            Cmd::Hidden => self.show_hidden,
+            Cmd::Preview => self.viewer.preview,
+            Cmd::Fullscreen => self.fullscreen,
+            Cmd::SortName => self.sort.key == SortKey::Name,
+            Cmd::SortDate => self.sort.key == SortKey::Date,
+            Cmd::SortReverse => self.sort.descending,
+            _ => return None,
+        })
+    }
+
+    fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        match cmd {
+            Cmd::MoveTo => self.open_move_dialog(false),
+            Cmd::CopyTo => self.open_move_dialog(true),
+            Cmd::Rename => self.open_rename_dialog(),
+            Cmd::RenameDir => self.open_rename_dir_dialog(self.dir.clone()),
+            Cmd::Trash => self.trash_targets(),
+            Cmd::Delete => self.open_delete_dialog(),
+            Cmd::Undo => self.undo_last(),
+            Cmd::Stream => self.toggle_stream(),
+            Cmd::Recursive => {
+                self.recursive = !self.recursive;
+                self.rescan();
+            }
+            Cmd::Hidden => {
+                self.show_hidden = !self.show_hidden;
+                self.tree.show_hidden = self.show_hidden;
+                self.tree.reload();
+                self.rescan();
+            }
+            Cmd::Preview => self.viewer.preview = !self.viewer.preview,
+            Cmd::Fullscreen => self.set_fullscreen(ctx, !self.fullscreen),
+            Cmd::SortName | Cmd::SortDate => {
+                let key = if cmd == Cmd::SortDate {
+                    SortKey::Date
+                } else {
+                    SortKey::Name
+                };
+                self.set_sort(Sort { key, ..self.sort });
+            }
+            Cmd::SortReverse => self.set_sort(Sort {
+                descending: !self.sort.descending,
+                ..self.sort
+            }),
+            Cmd::Parent => {
+                if let Some(p) = self.dir.parent().map(Path::to_path_buf) {
+                    self.navigate(p, None);
+                }
+            }
+            // The next two live in the toolbar, which fullscreen hides.
+            Cmd::RecentDirs => {
+                if self.enabled(cmd) {
+                    self.leave_fullscreen(ctx);
+                    Popup::open_id(ctx, recent_popup_id());
+                }
+            }
+            Cmd::EditPath => {
+                self.leave_fullscreen(ctx);
+                self.focus_path = true;
+            }
+            Cmd::Rescan => {
+                self.rescan();
+                self.tree.reload();
+            }
+            Cmd::Fit => self.viewer.toggle_fit(),
+            Cmd::FitWidth => self.viewer.toggle_fit_width(),
+            Cmd::ZoomActual => self.viewer.zoom_request = Some(ZoomReq::Actual),
+            Cmd::ZoomIn => self.viewer.zoom_request = Some(ZoomReq::In),
+            Cmd::ZoomOut => self.viewer.zoom_request = Some(ZoomReq::Out),
+            Cmd::ToggleMark => {
+                if !self.listing.is_empty() {
+                    self.marks.toggle(self.selected);
+                }
+            }
+            Cmd::SelectAll => self.marks.select_all(self.listing.len()),
+            Cmd::Escape => {
+                if !self.marks.is_empty() {
+                    self.marks.clear();
+                } else {
+                    self.leave_fullscreen(ctx);
+                }
+            }
+            Cmd::Help => self.dialog = Dialog::Help,
+            Cmd::Settings => self.dialog = Dialog::Settings,
+            // A normal close, so eframe still saves the settings.
+            Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    /// Menu letters and the key after them. Takes the events in order, so
+    /// both keys may arrive in the same frame. Returns whether the keyboard
+    /// belonged to a menu in this frame.
+    fn handle_menu_keys(&mut self, ctx: &egui::Context) -> bool {
+        let was_open = Menu::ALL
+            .into_iter()
+            .find(|m| Popup::is_id_open(ctx, m.popup_id()));
+        let mut open = was_open;
+        let mut run = None;
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = e
+                else {
+                    return true;
+                };
+                if run.is_some() {
+                    return true;
+                }
+                let Some(menu) = open else {
+                    let menu = Menu::ALL.into_iter().find(|m| m.key() == *key);
+                    if menu.is_none() || *repeat || !modifiers.is_none() {
+                        return true;
+                    }
+                    open = menu;
+                    return false;
+                };
+                // egui moves through the entries with these.
+                if matches!(
+                    key,
+                    Key::ArrowUp
+                        | Key::ArrowDown
+                        | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::Tab
+                        | Key::Enter
+                        | Key::Space
+                ) && !modifiers.any()
+                {
+                    return true;
+                }
+                if !*repeat && !is_modifier(*key) {
+                    run = commands::in_menu(menu, *modifiers, *key);
+                    open = None;
+                }
+                false
+            });
+        });
+        if open != was_open {
+            match (open, was_open) {
+                (Some(m), _) => Popup::open_id(ctx, m.popup_id()),
+                (None, Some(m)) => Popup::close_id(ctx, m.popup_id()),
+                (None, None) => {}
+            }
+        }
+        if let Some(cmd) = run {
+            self.run(ctx, cmd);
+        }
+        was_open.is_some() || open.is_some() || run.is_some()
     }
 
     fn select(&mut self, i: usize) {
@@ -1341,25 +1568,39 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        // Quit works everywhere, even in dialogs and text fields. A normal
-        // close, so eframe still saves the settings.
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        let pressed_cmd = |c: &commands::Command, extra_mods: bool| {
+            c.direct.iter().any(|&(m, k)| {
+                (m.shift || m.alt) == extra_mods && ctx.input_mut(|i| i.consume_key(m, k))
+            })
+        };
+        // Quit works everywhere, even in dialogs and text fields.
+        if pressed_cmd(commands::get(Cmd::Quit), false) {
+            self.run(ctx, Cmd::Quit);
             return;
         }
-        if ctx.egui_wants_keyboard_input()
-            || !matches!(self.dialog, Dialog::None)
-            || egui::Popup::is_any_open(ctx)
-        {
+        if !matches!(self.dialog, Dialog::None) {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Questionmark)) {
-            self.dialog = Dialog::Help;
+        let menu_open = Menu::ALL
+            .iter()
+            .any(|m| Popup::is_id_open(ctx, m.popup_id()));
+        if !menu_open && (ctx.egui_wants_keyboard_input() || Popup::is_any_open(ctx)) {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
-            self.dialog = Dialog::Settings;
+        if self.handle_menu_keys(ctx) {
             return;
+        }
+        // Most specific modifiers first: egui's consume_key ignores extra
+        // Shift/Alt, so a NONE pattern would also eat Shift+key.
+        for extra_mods in [true, false] {
+            for c in commands::all() {
+                if pressed_cmd(c, extra_mods) {
+                    self.run(ctx, c.cmd);
+                    if !matches!(self.dialog, Dialog::None) {
+                        return;
+                    }
+                }
+            }
         }
         // F1 / F2: previous / next image (both modes).
         if !self.listing.is_empty() {
@@ -1371,59 +1612,9 @@ impl App {
                 self.move_cursor(self.selected.saturating_sub(1), Sel::Clear);
             }
         }
-        // File operations and selection.
-        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Delete)) {
-            self.open_delete_dialog();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
-            self.trash_targets();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::R)) {
-            self.open_rename_dir_dialog(self.dir.clone());
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
-            self.open_rename_dialog();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
-            self.undo_last();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::M)) {
-            self.open_move_dialog(false);
-        }
-        // Ctrl+C: egui-winit delivers it as a clipboard Copy event, not a key.
-        let copy = ctx.input_mut(|i| {
-            let ev = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-            i.events.retain(|e| !matches!(e, egui::Event::Copy));
-            i.consume_key(Modifiers::COMMAND, Key::C) || ev
-        });
-        if copy {
-            self.open_move_dialog(true);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
-            self.marks.select_all(self.listing.len());
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space))
-            && !self.listing.is_empty()
-        {
-            self.marks.toggle(self.selected);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if !self.marks.is_empty() {
-                self.marks.clear();
-            } else if self.fullscreen {
-                self.set_fullscreen(ctx, false);
-            }
-        }
         let stream = self.viewer.mode == Mode::Stream;
         let cols = self.grid.cols.max(1) as i64;
         let page = (cols * 4).max(1);
-        // Match the most specific modifiers first: egui's consume_key ignores
-        // extra Shift/Alt, so a NONE pattern would also eat Shift+key.
-        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp))
-            && let Some(p) = self.dir.parent().map(Path::to_path_buf)
-        {
-            self.navigate(p, None);
-        }
         let shift = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k));
         let pressed = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
 
@@ -1494,43 +1685,6 @@ impl App {
                 }
             }
         }
-        if pressed(Key::F) || pressed(Key::F11) || pressed(Key::Enter) {
-            self.set_fullscreen(ctx, !self.fullscreen);
-        }
-        if pressed(Key::Z) {
-            self.viewer.toggle_fit();
-        }
-        if pressed(Key::Num1) {
-            self.viewer.zoom_request = Some(ZoomReq::Actual);
-        }
-        if pressed(Key::Plus) || pressed(Key::Equals) {
-            self.viewer.zoom_request = Some(ZoomReq::In);
-        }
-        if pressed(Key::Minus) {
-            self.viewer.zoom_request = Some(ZoomReq::Out);
-        }
-        if pressed(Key::S) {
-            self.toggle_stream();
-        }
-        if pressed(Key::W) {
-            self.viewer.toggle_fit_width();
-        }
-        if pressed(Key::R) {
-            self.recursive = !self.recursive;
-            self.rescan();
-        }
-        if pressed(Key::D) {
-            let key = if self.sort.key == SortKey::Date {
-                SortKey::Name
-            } else {
-                SortKey::Date
-            };
-            self.set_sort(Sort { key, ..self.sort });
-        }
-        if pressed(Key::F5) {
-            self.rescan();
-            self.tree.reload();
-        }
     }
 
     fn toggle_stream(&mut self) {
@@ -1547,20 +1701,77 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
+    fn leave_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.fullscreen {
+            self.set_fullscreen(ctx, false);
+        }
+    }
+
+    /// The menu bar; in fullscreen (`bar` unset) only the open menu, in the
+    /// corner of the screen.
+    fn menus(&mut self, ui: &mut egui::Ui, bar: bool) {
+        let mut run = None;
+        for menu in Menu::ALL {
+            let popup = if bar {
+                let mut title = egui::text::LayoutJob::default();
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let format = egui::TextFormat::simple(font, egui::Color32::PLACEHOLDER);
+                let (letter, rest) = menu.title().split_at(1);
+                title.append(
+                    letter,
+                    0.0,
+                    egui::TextFormat {
+                        underline: egui::Stroke::new(1.0, ui.visuals().text_color()),
+                        ..format.clone()
+                    },
+                );
+                title.append(rest, 0.0, format);
+                let button = ui.add(egui::Button::new(title).frame_when_inactive(false));
+                Popup::menu(&button)
+            } else {
+                Popup::new(
+                    menu.popup_id(),
+                    ui.ctx().clone(),
+                    ui.max_rect().min + egui::vec2(8.0, 8.0),
+                    ui.layer_id(),
+                )
+                .kind(egui::PopupKind::Menu)
+                .layout(egui::Layout::top_down_justified(egui::Align::Min))
+                .style(egui::containers::menu::menu_style)
+                .open_memory(None)
+            };
+            popup.id(menu.popup_id()).show(|ui| {
+                run = run.or(self.menu_entries(ui, menu, false));
+            });
+        }
+        if let Some(cmd) = run {
+            self.run(ui.ctx(), cmd);
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui
-                .button("Up")
-                .on_hover_text("Parent folder (Alt+Up)")
-                .clicked()
-                && let Some(p) = self.dir.parent().map(Path::to_path_buf)
-            {
-                self.navigate(p, None);
+            self.menus(ui, true);
+            ui.separator();
+            if ui.button("Up").on_hover_text(hint(Cmd::Parent)).clicked() {
+                self.run(ui.ctx(), Cmd::Parent);
             }
             let te = egui::TextEdit::singleline(&mut self.path_edit)
                 .hint_text("Folder or image path")
-                .desired_width(ui.available_width() - 470.0);
-            let r = ui.add(te);
+                .desired_width(ui.available_width() - 210.0)
+                .show(ui);
+            let r = te.response;
+            if std::mem::take(&mut self.focus_path) {
+                r.request_focus();
+                let mut state = te.state;
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(self.path_edit.chars().count()),
+                    )));
+                state.store(ui.ctx(), r.id);
+            }
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 let p = PathBuf::from(self.path_edit.trim());
                 if p.is_dir() {
@@ -1575,9 +1786,15 @@ impl App {
             let mut go = None;
             let button = ui
                 .add_enabled(self.recent_dirs.len() > 1, egui::Button::new("▾"))
-                .on_hover_text("Recent folders");
+                .on_hover_text(format!(
+                    "Recent folders ({})",
+                    commands::get(Cmd::RecentDirs)
+                        .sequence_text(Menu::Go)
+                        .unwrap()
+                ));
             let field = r.rect.union(button.rect);
-            egui::Popup::menu(&button)
+            Popup::menu(&button)
+                .id(recent_popup_id())
                 .anchor(egui::PopupAnchor::ParentRect(field))
                 .align(egui::RectAlign::BOTTOM_START)
                 .width(field.width())
@@ -1616,21 +1833,6 @@ impl App {
                     });
                 }
             }
-            if ui
-                .checkbox(&mut self.recursive, "Recursive")
-                .on_hover_text("Include subfolders (R)")
-                .changed()
-            {
-                self.rescan();
-            }
-            let mut stream = self.viewer.mode == Mode::Stream;
-            if ui
-                .checkbox(&mut stream, "Stream")
-                .on_hover_text("Scrollable stream of images (S)")
-                .changed()
-            {
-                self.toggle_stream();
-            }
             // Zoom / fit: shows the current state, also lets you pick one.
             let current = self.viewer.fit_mode();
             let text = match self.viewer.manual_zoom_pct() {
@@ -1642,57 +1844,60 @@ impl App {
                 .selected_text(text)
                 .width(96.0)
                 .show_ui(ui, |ui| {
+                    let key = |cmd| commands::get(cmd).direct_text().unwrap();
                     for m in FitMode::ALL {
-                        if ui
-                            .selectable_label(!manual && m == current, m.label())
-                            .clicked()
-                        {
+                        let cmd = if m == FitMode::Width {
+                            Cmd::FitWidth
+                        } else {
+                            Cmd::Fit
+                        };
+                        let button = egui::Button::selectable(!manual && m == current, m.label())
+                            .shortcut_text(key(cmd));
+                        if ui.add(button).clicked() {
                             self.viewer.set_fit_mode(m);
                         }
                     }
                     let single = self.viewer.mode == Mode::Single;
                     if ui
-                        .add_enabled(single, egui::Button::selectable(false, "100 %"))
+                        .add_enabled(
+                            single,
+                            egui::Button::selectable(false, "100 %")
+                                .shortcut_text(key(Cmd::ZoomActual)),
+                        )
                         .clicked()
                     {
                         self.viewer.zoom_request = Some(ZoomReq::Actual);
                     }
                 })
                 .response
-                .on_hover_text(
-                    "Zoom: Z fit / fit and enlarge small images, W fit width, \
-                     1 100 %, +/- or Ctrl+wheel zoom",
-                );
-            let mut sort = self.sort;
-            egui::ComboBox::from_id_salt("sort")
-                .selected_text(match sort.key {
-                    SortKey::Name => "Name",
-                    SortKey::Date => "Date",
-                })
-                .width(70.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut sort.key, SortKey::Name, "Name");
-                    ui.selectable_value(&mut sort.key, SortKey::Date, "Date modified");
-                })
-                .response
-                .on_hover_text("Sort files and folders (D toggles)");
+                .on_hover_text(commands::localize("Zoom (+/- or Ctrl+wheel)"));
+            if ui.button("⚙").on_hover_text(hint(Cmd::Settings)).clicked() {
+                self.run(ui.ctx(), Cmd::Settings);
+            }
             if ui
-                .selectable_label(
-                    sort.descending,
-                    if sort.descending { "Desc" } else { "Asc" },
-                )
-                .on_hover_text("Reverse sort order")
+                .button("?")
+                .on_hover_text("Keyboard shortcuts (?)")
                 .clicked()
             {
-                sort.descending = !sort.descending;
-            }
-            self.set_sort(sort);
-            if ui.checkbox(&mut self.show_hidden, "Hidden").changed() {
-                self.tree.show_hidden = self.show_hidden;
-                self.tree.reload();
-                self.rescan();
+                self.run(ui.ctx(), Cmd::Help);
             }
         });
+    }
+
+    /// Settings that change what is listed or how, if not the default.
+    fn status_modes(&self, ui: &mut egui::Ui) {
+        let modes = [
+            (self.recursive, "Recursive"),
+            (self.viewer.mode == Mode::Stream, "Stream"),
+            (self.show_hidden, "Hidden files"),
+            (self.sort.key == SortKey::Date, "By date"),
+            (self.sort.descending, "Reversed"),
+        ];
+        let on: Vec<&str> = modes.iter().filter(|m| m.0).map(|m| m.1).collect();
+        if !on.is_empty() {
+            ui.separator();
+            ui.label(on.join(" · "));
+        }
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
@@ -1771,6 +1976,7 @@ impl App {
             let l = &self.listing;
             if l.is_empty() {
                 ui.label("No images");
+                self.status_modes(ui);
             } else {
                 let i = self.selected;
                 // Total size of the listed images; "…" while counting.
@@ -1786,6 +1992,7 @@ impl App {
                     _ => String::new(),
                 };
                 ui.label(format!("{} / {}{total}", fmt_n(i + 1), fmt_n(l.len())));
+                self.status_modes(ui);
                 ui.separator();
                 let shown = if l.recursive {
                     l.path(i)
@@ -1832,6 +2039,34 @@ impl App {
             });
         });
     }
+}
+
+fn recent_popup_id() -> egui::Id {
+    egui::Id::unique("recent_dirs")
+}
+
+/// Tooltip text, e.g. "Parent folder (Alt+Up)".
+fn hint(cmd: Cmd) -> String {
+    let c = commands::get(cmd);
+    match c.direct_text() {
+        Some(key) => format!("{} ({key})", c.label),
+        None => c.label.to_string(),
+    }
+}
+
+fn is_modifier(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ShiftLeft
+            | Key::ShiftRight
+            | Key::ControlLeft
+            | Key::ControlRight
+            | Key::AltLeft
+            | Key::AltRight
+            | Key::SuperLeft
+            | Key::SuperRight
+            | Key::CapsLock
+    )
 }
 
 /// Format ns-since-epoch as local "YYYY-MM-DD HH:MM:SS".
@@ -1892,6 +2127,7 @@ impl App {
         self.thumbs.poll(&ctx);
         self.full.poll(&ctx);
         self.handle_keys(&ctx);
+        self.viewer.ignore_clicks = Popup::is_any_open(&ctx);
         let ppp = ctx.pixels_per_point();
         self.thumbs
             .set_flavor(Flavor::for_pixels(self.thumb_pt * ppp));
@@ -1977,6 +2213,9 @@ impl App {
         }
         let mut wanted = Vec::new();
         egui::CentralPanel::no_frame().show(ui, |ui| {
+            if self.fullscreen {
+                self.menus(ui, false);
+            }
             let sel = (!listing.is_empty()).then_some(self.selected);
             #[cfg(target_os = "linux")]
             {
