@@ -9,7 +9,7 @@ readme = "README.md"
 license = "MIT"
 keywords = ["image-viewer", "thumbnails", "egui", "wayland", "x11"]
 categories = ["multimedia::images"]
-exclude = ["/.github", "/CLAUDE.md", "/docs"]
+exclude = ["/.github", "/CLAUDE.md", "/docs", "/examples"]
 
 [package.metadata.deb]
 maintainer = "cpulvermacher <cpulvermacher@users.noreply.github.com>"
