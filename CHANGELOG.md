@@ -1,6 +1,6 @@
 # Change Log
 
-## [Unreleased]
+## [0.16.1]
 - Order menu is now Sort (`S`), with Ascending (`S` `A`) and Descending (`S` `Z`) instead of Reverse
 
 ## [0.16.0] (pre-release)
