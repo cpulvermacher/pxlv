@@ -751,6 +751,8 @@ fn edit_path_and_recent_folders() {
     press(&mut h, Key::Enter);
     let dir = f.dir();
     wait(&mut h, "recent", |a| a.dir == dir && a.scan.is_none());
+    menu(&mut h, Key::G, Key::U);
+    assert_eq!(h.state().dir, f.root);
 }
 
 #[test]

@@ -51,7 +51,7 @@ commands also have a direct key.
 | `O` `N` | | sort by name |
 | `O` `D` | | sort by date modified |
 | `O` `R` | | reverse the sort order |
-| `G` `P` | `Alt+Up` | parent folder |
+| `G` `U` | `Alt+Up` | up to parent folder |
 | `G` `R` | | recent folders (those that contained images; also ▾ next to the path) |
 | `G` `L` | `Ctrl+L` | edit the path |
 

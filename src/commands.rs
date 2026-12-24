@@ -200,8 +200,8 @@ pub const SECTIONS: &[Section] = &[
         commands: &[
             entry(
                 Cmd::Parent,
-                "Parent folder",
-                (NONE, Key::P),
+                "Up to parent folder",
+                (NONE, Key::U),
                 &[(Modifiers::ALT, Key::ArrowUp)],
             ),
             entry(Cmd::RecentDirs, "Recent folders…", (NONE, Key::R), &[]),
