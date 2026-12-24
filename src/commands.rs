@@ -20,7 +20,8 @@ pub enum Cmd {
     Fullscreen,
     SortName,
     SortDate,
-    SortReverse,
+    SortAsc,
+    SortDesc,
     Parent,
     RecentDirs,
     EditPath,
@@ -43,18 +44,18 @@ pub enum Cmd {
 pub enum Menu {
     Files,
     View,
-    Order,
+    Sort,
     Go,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 4] = [Menu::Files, Menu::View, Menu::Order, Menu::Go];
+    pub const ALL: [Menu; 4] = [Menu::Files, Menu::View, Menu::Sort, Menu::Go];
 
     pub fn title(self) -> &'static str {
         match self {
             Menu::Files => "Files",
             Menu::View => "View",
-            Menu::Order => "Order",
+            Menu::Sort => "Sort",
             Menu::Go => "Go",
         }
     }
@@ -64,7 +65,7 @@ impl Menu {
         match self {
             Menu::Files => Key::F,
             Menu::View => Key::V,
-            Menu::Order => Key::O,
+            Menu::Sort => Key::S,
             Menu::Go => Key::G,
         }
     }
@@ -185,12 +186,13 @@ pub const SECTIONS: &[Section] = &[
         extra: &[("Double-click a thumbnail", "Fullscreen")],
     },
     Section {
-        title: "Order",
-        menu: Some(Menu::Order),
+        title: "Sort",
+        menu: Some(Menu::Sort),
         commands: &[
             entry(Cmd::SortName, "By name", (NONE, Key::N), &[]),
             entry(Cmd::SortDate, "By date modified", (NONE, Key::D), &[]),
-            entry(Cmd::SortReverse, "Reverse", (NONE, Key::R), &[]),
+            entry(Cmd::SortAsc, "Ascending", (NONE, Key::A), &[]),
+            entry(Cmd::SortDesc, "Descending", (NONE, Key::Z), &[]),
         ],
         extra: &[],
     },

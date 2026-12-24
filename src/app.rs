@@ -1386,7 +1386,8 @@ impl App {
             Cmd::Fullscreen => self.fullscreen,
             Cmd::SortName => self.sort.key == SortKey::Name,
             Cmd::SortDate => self.sort.key == SortKey::Date,
-            Cmd::SortReverse => self.sort.descending,
+            Cmd::SortAsc => !self.sort.descending,
+            Cmd::SortDesc => self.sort.descending,
             _ => return None,
         })
     }
@@ -1421,8 +1422,8 @@ impl App {
                 };
                 self.set_sort(Sort { key, ..self.sort });
             }
-            Cmd::SortReverse => self.set_sort(Sort {
-                descending: !self.sort.descending,
+            Cmd::SortAsc | Cmd::SortDesc => self.set_sort(Sort {
+                descending: cmd == Cmd::SortDesc,
                 ..self.sort
             }),
             Cmd::Parent => {
@@ -1891,7 +1892,7 @@ impl App {
             (self.viewer.mode == Mode::Stream, "Stream"),
             (self.show_hidden, "Hidden files"),
             (self.sort.key == SortKey::Date, "By date"),
-            (self.sort.descending, "Reversed"),
+            (self.sort.descending, "Descending"),
         ];
         let on: Vec<&str> = modes.iter().filter(|m| m.0).map(|m| m.1).collect();
         if !on.is_empty() {

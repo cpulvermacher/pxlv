@@ -211,10 +211,10 @@ fn view_and_listing_toggles() {
     assert!(h.state().viewer.mode == Mode::Single);
     press(&mut h, Key::W);
     assert!(h.state().viewer.fit_width);
-    menu(&mut h, Key::O, Key::D);
+    menu(&mut h, Key::S, Key::D);
     assert!(h.state().sort.key == SortKey::Date);
     wait(&mut h, "date sort scan", |a| a.scan.is_none());
-    menu(&mut h, Key::O, Key::N);
+    menu(&mut h, Key::S, Key::N);
     assert!(h.state().sort.key == SortKey::Name);
     // Recursive: the subfolder's image joins the listing.
     menu(&mut h, Key::V, Key::R);
@@ -654,13 +654,15 @@ fn menus_open_and_close_with_keys() {
 fn menu_keys_in_one_frame() {
     let f = Fixture::new("menu-fast");
     let mut h = f.harness(f.dir(), Settings::default());
-    h.key_press(Key::O);
-    h.key_press(Key::R);
+    h.key_press(Key::S);
+    h.key_press(Key::Z);
     h.step();
     assert!(h.state().sort.descending);
     assert_eq!(open_menu(&h), None);
-    wait(&mut h, "reverse scan", |a| a.scan.is_none());
+    wait(&mut h, "descending scan", |a| a.scan.is_none());
     assert_eq!(names(h.state())[0], "e.jpg");
+    menu(&mut h, Key::S, Key::A);
+    assert!(!h.state().sort.descending);
 }
 
 #[test]

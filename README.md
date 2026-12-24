@@ -28,7 +28,7 @@ set.
 
 ## Keys
 
-Commands are grouped in four menus: **F**iles, **V**iew, **O**rder and **G**o.
+Commands are grouped in four menus: **F**iles, **V**iew, **S**ort and **G**o.
 Press the underlined letter, then the key shown next to the entry; for example,
 `F` `M` moves files. The menus also work with the mouse, and in fullscreen they
 open over the image. Esc or any key that isn't listed closes a menu. Common
@@ -48,9 +48,10 @@ commands also have a direct key.
 | `V` `H` | | hidden files and folders |
 | `V` `P` | | preview: show the thumbnail scaled up (blurry) until an image is decoded; when off (the default), the previous image stays on screen |
 | `V` `F` | `Enter`, `F11` | fullscreen (also double-click a thumbnail); Esc to leave |
-| `O` `N` | | sort by name |
-| `O` `D` | | sort by date modified |
-| `O` `R` | | reverse the sort order |
+| `S` `N` | | sort by name |
+| `S` `D` | | sort by date modified |
+| `S` `A` | | ascending |
+| `S` `Z` | | descending |
 | `G` `U` | `Alt+Up` | up to parent folder |
 | `G` `R` | | recent folders (those that contained images; also ▾ next to the path) |
 | `G` `L` | `Ctrl+L` | edit the path |
