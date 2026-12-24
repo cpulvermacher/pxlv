@@ -1,5 +1,10 @@
 # Change Log
 
+## [0.16.1]
+- File operations moved from Files to a new Edit menu (`E`), e.g. `E` `M` to move files
+- File menu (`F`) with settings, shortcuts, rescan and quit; replaces the ⚙ and ? buttons
+- Order menu is now Sort (`S`), with Ascending (`S` `A`) and Descending (`S` `Z`) instead of Reverse
+
 ## [0.16.0] (pre-release)
 - Menu bar (Files, View, Order, Go) with two-key shortcuts, e.g. `F` `M` to move files; see `?`
 - Changed keys: `F` opens the Files menu (fullscreen: Enter, F11); S, R, D, Ctrl+M, Ctrl+C, Ctrl+R and Ctrl+Shift+R moved into the menus

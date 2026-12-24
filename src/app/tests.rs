@@ -211,10 +211,10 @@ fn view_and_listing_toggles() {
     assert!(h.state().viewer.mode == Mode::Single);
     press(&mut h, Key::W);
     assert!(h.state().viewer.fit_width);
-    menu(&mut h, Key::O, Key::D);
+    menu(&mut h, Key::S, Key::D);
     assert!(h.state().sort.key == SortKey::Date);
     wait(&mut h, "date sort scan", |a| a.scan.is_none());
-    menu(&mut h, Key::O, Key::N);
+    menu(&mut h, Key::S, Key::N);
     assert!(h.state().sort.key == SortKey::Name);
     // Recursive: the subfolder's image joins the listing.
     menu(&mut h, Key::V, Key::R);
@@ -245,7 +245,7 @@ fn help_dialog_blocks_app_keys() {
 fn rename_one_file() {
     let f = Fixture::new("rename");
     let mut h = f.harness(f.dir().join("b.jpg"), Settings::default());
-    menu(&mut h, Key::F, Key::R);
+    menu(&mut h, Key::E, Key::R);
     assert!(matches!(h.state().dialog, Dialog::Rename { .. }));
     h.step(); // the name field takes focus with the stem selected
     type_text(&mut h, "renamed"); // replaces the selected stem
@@ -266,7 +266,7 @@ fn rename_with_template() {
     let f = Fixture::new("rename-tpl");
     let mut h = f.harness(f.dir(), Settings::default());
     press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
-    menu(&mut h, Key::F, Key::R);
+    menu(&mut h, Key::E, Key::R);
     h.step();
     // Template preselected up to {ext}: replace it.
     type_text(&mut h, "x_{name}");
@@ -318,7 +318,7 @@ fn move_into_new_folder() {
     press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
     press(&mut h, Key::M); // plain M does nothing
     assert!(matches!(h.state().dialog, Dialog::None));
-    menu(&mut h, Key::F, Key::M);
+    menu(&mut h, Key::E, Key::M);
     assert!(matches!(h.state().dialog, Dialog::Move { .. }));
     h.step(); // the folder field takes focus
     press_mod(&mut h, Modifiers::COMMAND, Key::A);
@@ -418,7 +418,7 @@ fn undo_rename_with_swapped_names() {
 fn rename_current_folder_and_undo() {
     let f = Fixture::new("rename-dir");
     let mut h = f.harness(f.dir().join("c.jpg"), Settings::default());
-    press(&mut h, Key::F);
+    press(&mut h, Key::E);
     press_mod(&mut h, Modifiers::SHIFT, Key::R);
     assert!(matches!(h.state().dialog, Dialog::RenameDir { .. }));
     h.step(); // the whole name is selected
@@ -527,7 +527,7 @@ fn copy_into_new_folder() {
     let mut h = f.harness(f.dir().join("a.jpg"), Settings::default());
     let target = f.root.join("copies");
     press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight); // a, b
-    menu(&mut h, Key::F, Key::C);
+    menu(&mut h, Key::E, Key::C);
     assert!(matches!(h.state().dialog, Dialog::Move { copy: true, .. }));
     h.step(); // the dialog is drawn; the folder field takes focus
     h.get_by_label("Copy 2 files");
@@ -557,7 +557,7 @@ fn copy_never_overwrites() {
     let target = f.root.join("t");
     std::fs::create_dir(&target).unwrap();
     std::fs::write(target.join("a.jpg"), b"keep").unwrap();
-    menu(&mut h, Key::F, Key::C);
+    menu(&mut h, Key::E, Key::C);
     assert!(matches!(h.state().dialog, Dialog::Move { copy: true, .. }));
     let (items, id) = (h.state().targets(), h.state().listing.id);
     h.state_mut().dialog = Dialog::None;
@@ -627,22 +627,22 @@ fn open_menu(h: &Harness<'_, App>) -> Option<Menu> {
 fn menus_open_and_close_with_keys() {
     let f = Fixture::new("menu-keys");
     let mut h = f.harness(f.dir(), Settings::default());
-    press(&mut h, Key::F);
-    assert_eq!(open_menu(&h), Some(Menu::Files));
+    press(&mut h, Key::E);
+    assert_eq!(open_menu(&h), Some(Menu::Edit));
     h.step();
     h.get_by_label("Move to folder…");
     // Esc and unlisted keys close it without doing anything.
     press(&mut h, Key::Escape);
     assert_eq!(open_menu(&h), None);
-    press(&mut h, Key::F);
+    press(&mut h, Key::E);
     press(&mut h, Key::Z);
     assert_eq!(open_menu(&h), None);
     assert!(!h.state().viewer.fit_upscale);
     assert!(matches!(h.state().dialog, Dialog::None));
     // A modifier key on its own keeps it open (Shift+R).
-    press(&mut h, Key::F);
+    press(&mut h, Key::E);
     press(&mut h, Key::ShiftLeft);
-    assert_eq!(open_menu(&h), Some(Menu::Files));
+    assert_eq!(open_menu(&h), Some(Menu::Edit));
     press_mod(&mut h, Modifiers::SHIFT, Key::R);
     assert!(matches!(h.state().dialog, Dialog::RenameDir { .. }));
     // No menus while a dialog is open.
@@ -654,13 +654,15 @@ fn menus_open_and_close_with_keys() {
 fn menu_keys_in_one_frame() {
     let f = Fixture::new("menu-fast");
     let mut h = f.harness(f.dir(), Settings::default());
-    h.key_press(Key::O);
-    h.key_press(Key::R);
+    h.key_press(Key::S);
+    h.key_press(Key::Z);
     h.step();
     assert!(h.state().sort.descending);
     assert_eq!(open_menu(&h), None);
-    wait(&mut h, "reverse scan", |a| a.scan.is_none());
+    wait(&mut h, "descending scan", |a| a.scan.is_none());
     assert_eq!(names(h.state())[0], "e.jpg");
+    menu(&mut h, Key::S, Key::A);
+    assert!(!h.state().sort.descending);
 }
 
 #[test]
@@ -668,7 +670,7 @@ fn menu_direct_key_and_arrows() {
     let f = Fixture::new("menu-arrows");
     let mut h = f.harness(f.dir(), Settings::default());
     // The direct key shown next to an entry works in the open menu too.
-    press(&mut h, Key::F);
+    press(&mut h, Key::E);
     press_mod(&mut h, Modifiers::SHIFT, Key::Delete);
     assert!(matches!(h.state().dialog, Dialog::ConfirmDelete { .. }));
     h.step();
@@ -784,4 +786,24 @@ fn click_outside_closes_menu_only() {
         click(&mut h);
         assert_eq!(h.state().selected, 1);
     }
+}
+
+#[test]
+fn file_menu() {
+    let f = Fixture::new("menu-file");
+    let mut h = f.harness(f.dir(), Settings::default());
+    menu(&mut h, Key::F, Key::S);
+    assert!(matches!(h.state().dialog, Dialog::Settings));
+    h.step();
+    press(&mut h, Key::Escape);
+    menu(&mut h, Key::F, Key::H);
+    assert!(matches!(h.state().dialog, Dialog::Help));
+    h.step();
+    press(&mut h, Key::Escape);
+    write_jpeg(&f.dir().join("new.jpg"), 20, 20);
+    menu(&mut h, Key::F, Key::R);
+    wait(&mut h, "rescan", |a| a.scan.is_none());
+    assert_eq!(h.state().listing.len(), 6);
+    menu(&mut h, Key::E, Key::A);
+    assert_eq!(h.state().marks.len(), 6);
 }

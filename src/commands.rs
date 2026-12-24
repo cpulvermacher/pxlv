@@ -20,7 +20,8 @@ pub enum Cmd {
     Fullscreen,
     SortName,
     SortDate,
-    SortReverse,
+    SortAsc,
+    SortDesc,
     Parent,
     RecentDirs,
     EditPath,
@@ -41,20 +42,22 @@ pub enum Cmd {
 /// A menu opened by its letter; a second key then picks an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
-    Files,
+    File,
+    Edit,
     View,
-    Order,
+    Sort,
     Go,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 4] = [Menu::Files, Menu::View, Menu::Order, Menu::Go];
+    pub const ALL: [Menu; 5] = [Menu::File, Menu::Edit, Menu::View, Menu::Sort, Menu::Go];
 
     pub fn title(self) -> &'static str {
         match self {
-            Menu::Files => "Files",
+            Menu::File => "File",
+            Menu::Edit => "Edit",
             Menu::View => "View",
-            Menu::Order => "Order",
+            Menu::Sort => "Sort",
             Menu::Go => "Go",
         }
     }
@@ -62,9 +65,10 @@ impl Menu {
     /// The first letter of the title (underlined in the menu bar).
     pub fn key(self) -> Key {
         match self {
-            Menu::Files => Key::F,
+            Menu::File => Key::F,
+            Menu::Edit => Key::E,
             Menu::View => Key::V,
-            Menu::Order => Key::O,
+            Menu::Sort => Key::S,
             Menu::Go => Key::G,
         }
     }
@@ -130,9 +134,36 @@ const fn direct(cmd: Cmd, label: &'static str, direct: &'static [Shortcut]) -> C
 
 pub const SECTIONS: &[Section] = &[
     Section {
-        title: "Files",
-        menu: Some(Menu::Files),
+        title: "File",
+        menu: Some(Menu::File),
         commands: &[
+            entry(
+                Cmd::Settings,
+                "Settings…",
+                (NONE, Key::S),
+                &[(COMMAND, Key::Comma)],
+            ),
+            entry(
+                Cmd::Help,
+                "Keyboard shortcuts…",
+                (NONE, Key::H),
+                &[(NONE, Key::Questionmark)],
+            ),
+            entry(
+                Cmd::Rescan,
+                "Rescan folder",
+                (NONE, Key::R),
+                &[(NONE, Key::F5)],
+            ),
+            entry(Cmd::Quit, "Quit", (NONE, Key::Q), &[(COMMAND, Key::Q)]),
+        ],
+        extra: &[],
+    },
+    Section {
+        title: "Edit",
+        menu: Some(Menu::Edit),
+        commands: &[
+            entry(Cmd::Undo, "Undo", (NONE, Key::U), &[(COMMAND, Key::Z)]),
             entry(Cmd::MoveTo, "Move to folder…", (NONE, Key::M), &[]),
             entry(Cmd::CopyTo, "Copy to folder…", (NONE, Key::C), &[]),
             entry(Cmd::Rename, "Rename…", (NONE, Key::R), &[]),
@@ -154,10 +185,15 @@ pub const SECTIONS: &[Section] = &[
                 (NONE, Key::D),
                 &[(SHIFT, Key::Delete)],
             ),
-            entry(Cmd::Undo, "Undo", (NONE, Key::U), &[(COMMAND, Key::Z)]),
+            entry(
+                Cmd::SelectAll,
+                "Select all",
+                (NONE, Key::A),
+                &[(COMMAND, Key::A)],
+            ),
         ],
         extra: &[
-            ("Right-click in grid", "File operations menu"),
+            ("Right-click in grid", "Edit menu"),
             ("Right-click in tree", "Rename that folder"),
             ("Drag thumbnails onto a folder", "Move there"),
         ],
@@ -185,12 +221,13 @@ pub const SECTIONS: &[Section] = &[
         extra: &[("Double-click a thumbnail", "Fullscreen")],
     },
     Section {
-        title: "Order",
-        menu: Some(Menu::Order),
+        title: "Sort",
+        menu: Some(Menu::Sort),
         commands: &[
             entry(Cmd::SortName, "By name", (NONE, Key::N), &[]),
             entry(Cmd::SortDate, "By date modified", (NONE, Key::D), &[]),
-            entry(Cmd::SortReverse, "Reverse", (NONE, Key::R), &[]),
+            entry(Cmd::SortAsc, "Ascending", (NONE, Key::A), &[]),
+            entry(Cmd::SortDesc, "Descending", (NONE, Key::Z), &[]),
         ],
         extra: &[],
     },
@@ -207,7 +244,7 @@ pub const SECTIONS: &[Section] = &[
             entry(Cmd::RecentDirs, "Recent folders…", (NONE, Key::R), &[]),
             entry(
                 Cmd::EditPath,
-                "Edit path",
+                "Location",
                 (NONE, Key::L),
                 &[(COMMAND, Key::L)],
             ),
@@ -274,7 +311,6 @@ pub const SECTIONS: &[Section] = &[
                 // The real Ctrl key on macOS too: Cmd+Space is Spotlight.
                 &[(Modifiers::CTRL, Key::Space)],
             ),
-            direct(Cmd::SelectAll, "Select all", &[(COMMAND, Key::A)]),
             direct(
                 Cmd::Escape,
                 "Clear selection, leave fullscreen",
@@ -289,21 +325,6 @@ pub const SECTIONS: &[Section] = &[
             ),
             ("Ctrl+arrows", "Move without changing the selection"),
         ],
-    },
-    Section {
-        title: "Application",
-        menu: None,
-        commands: &[
-            direct(Cmd::Rescan, "Rescan", &[(NONE, Key::F5)]),
-            direct(
-                Cmd::Help,
-                "Show / hide this list",
-                &[(NONE, Key::Questionmark)],
-            ),
-            direct(Cmd::Settings, "Settings", &[(COMMAND, Key::Comma)]),
-            direct(Cmd::Quit, "Quit", &[(COMMAND, Key::Q)]),
-        ],
-        extra: &[],
     },
 ];
 
@@ -375,7 +396,7 @@ impl Command {
         self.direct.first().map(|&s| shortcut_text(s))
     }
 
-    /// Menu letter and key, e.g. "F M".
+    /// Menu letter and key, e.g. "E M".
     pub fn sequence_text(&self, menu: Menu) -> Option<String> {
         self.menu_key
             .map(|k| format!("{} {}", menu.key().name(), shortcut_text(k)))
