@@ -1268,22 +1268,17 @@ impl App {
         self.select(i);
     }
 
-    /// Right-click menu of the grid: the Files menu plus selection.
+    /// Right-click menu of the grid: the Edit menu plus "Clear selection".
     fn context_menu(&mut self, ui: &mut egui::Ui) {
-        let mut run = self.menu_entries(ui, Menu::Files, true);
-        ui.separator();
-        for cmd in [Cmd::SelectAll, Cmd::Escape] {
-            if cmd == Cmd::Escape && self.marks.is_empty() {
-                continue;
-            }
-            let c = commands::get(cmd);
-            let label = match cmd {
-                Cmd::Escape => "Clear selection",
-                _ => c.label,
-            };
-            let button = egui::Button::new(label).shortcut_text(c.direct_text().unwrap());
-            if ui.add(button).clicked() {
-                run = Some(cmd);
+        let mut run = self.menu_entries(ui, Menu::Edit, true);
+        if !self.marks.is_empty() {
+            ui.separator();
+            let key = commands::get(Cmd::Escape).direct_text().unwrap();
+            if ui
+                .add(egui::Button::new("Clear selection").shortcut_text(key))
+                .clicked()
+            {
+                run = Some(Cmd::Escape);
             }
         }
         if let Some(cmd) = run {
@@ -1293,7 +1288,7 @@ impl App {
     }
 
     /// The entries of `menu`; returns the clicked one. `sequence` shows the
-    /// whole key sequence ("F M") instead of the key inside the menu.
+    /// whole key sequence ("E M") instead of the key inside the menu.
     fn menu_entries(&self, ui: &mut egui::Ui, menu: Menu, sequence: bool) -> Option<Cmd> {
         let mut run = None;
         let key_text = |c: &commands::Command| match (sequence, c.menu_key) {
@@ -1759,7 +1754,7 @@ impl App {
             }
             let te = egui::TextEdit::singleline(&mut self.path_edit)
                 .hint_text("Folder or image path")
-                .desired_width(ui.available_width() - 210.0)
+                .desired_width(ui.available_width() - 145.0)
                 .show(ui);
             let r = te.response;
             if std::mem::take(&mut self.focus_path) {
@@ -1872,16 +1867,6 @@ impl App {
                 })
                 .response
                 .on_hover_text(commands::localize("Zoom (+/- or Ctrl+wheel)"));
-            if ui.button("⚙").on_hover_text(hint(Cmd::Settings)).clicked() {
-                self.run(ui.ctx(), Cmd::Settings);
-            }
-            if ui
-                .button("?")
-                .on_hover_text("Keyboard shortcuts (?)")
-                .clicked()
-            {
-                self.run(ui.ctx(), Cmd::Help);
-            }
         });
     }
 

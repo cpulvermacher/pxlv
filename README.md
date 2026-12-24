@@ -28,21 +28,26 @@ set.
 
 ## Keys
 
-Commands are grouped in four menus: **F**iles, **V**iew, **S**ort and **G**o.
+Commands are grouped in five menus: **F**ile, **E**dit, **V**iew, **S**ort and **G**o.
 Press the underlined letter, then the key shown next to the entry; for example,
-`F` `M` moves files. The menus also work with the mouse, and in fullscreen they
+`E` `M` moves files. The menus also work with the mouse, and in fullscreen they
 open over the image. Esc or any key that isn't listed closes a menu. Common
 commands also have a direct key.
 
 | Menu | Direct | Action |
 | --- | --- | --- |
-| `F` `M` | | move to folder… (creates the folder if it's missing) |
-| `F` `C` | | copy to folder… (same dialog; never overwrites, keeps timestamps) |
-| `F` `R` | | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |
-| `F` `Shift+R` | | rename the current folder (other folders: right-click in the tree) |
-| `F` `T` | `Del` | move to trash |
-| `F` `D` | `Shift+Del` | delete permanently (asks first) |
-| `F` `U` | `Ctrl+Z` | undo the last move, copy (copies go to the trash), trash or rename |
+| `F` `S` | `Ctrl+,` | settings (thumbnail size, preview) |
+| `F` `H` | `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
+| `F` `R` | `F5` | rescan |
+| `F` `Q` | `Ctrl+Q` | quit |
+| `E` `U` | `Ctrl+Z` | undo the last move, copy (copies go to the trash), trash or rename |
+| `E` `M` | | move to folder… (creates the folder if it's missing) |
+| `E` `C` | | copy to folder… (same dialog; never overwrites, keeps timestamps) |
+| `E` `R` | | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |
+| `E` `Shift+R` | | rename the current folder (other folders: right-click in the tree) |
+| `E` `T` | `Del` | move to trash |
+| `E` `D` | `Shift+Del` | delete permanently (asks first) |
+| `E` `A` | `Ctrl+A` | select all |
 | `V` `S` | | stream mode (Space / Shift+Space step image by image) |
 | `V` `R` | | recursive mode (grid and viewer include all subfolders) |
 | `V` `H` | | hidden files and folders |
@@ -54,7 +59,7 @@ commands also have a direct key.
 | `S` `Z` | | descending |
 | `G` `U` | `Alt+Up` | up to parent folder |
 | `G` `R` | | recent folders (those that contained images; also ▾ next to the path) |
-| `G` `L` | `Ctrl+L` | edit the path |
+| `G` `L` | `Ctrl+L` | location: type a path |
 
 | Key | Action |
 | --- | --- |
@@ -73,14 +78,9 @@ commands also have a direct key.
 | Shift+arrows / PgUp / PgDn / Home / End | extend the selection from the anchor |
 | Ctrl+arrows | move without changing the selection |
 | `Ctrl+Space` | select / unselect the current file |
-| `Ctrl+A` | select all |
 | `Esc` | close the menu, clear the selection, or leave fullscreen |
 | Drag thumbnails onto a tree folder | move there |
-| Right-click in grid | file operations menu |
-| `F5` | rescan |
-| `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
-| `Ctrl+,` | settings (thumbnail size, preview) |
-| `Ctrl+Q` | quit |
+| Right-click in grid | Edit menu |
 
 ## File operations
 
