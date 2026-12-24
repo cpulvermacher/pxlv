@@ -1,5 +1,5 @@
 //! Generates the sample pictures for the README screenshot (see
-//! docs/screenshot.sh): `cargo run --release --example sample_pictures DIR`.
+//! util/screenshot.sh): `cargo run --release --example sample_pictures DIR`.
 
 use std::path::Path;
 

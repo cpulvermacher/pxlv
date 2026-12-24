@@ -3,7 +3,7 @@
 # in a virtual X server. Linux only; needs Xvfb, xauth, xdotool, ImageMagick
 # and a Vulkan driver (Debian/Ubuntu: xvfb xauth xdotool imagemagick
 # mesa-vulkan-drivers libxkbcommon-x11-0).
-# Usage: docs/screenshot.sh [OUTPUT.png]
+# Usage: util/screenshot.sh [OUTPUT.png]
 set -euo pipefail
 
 # Second stage, inside the virtual X server and a private mount namespace.
@@ -32,14 +32,14 @@ if [ "${1:-}" = --capture ]; then
     exit
 fi
 
-OUT=$(realpath "${1:-$(dirname "$0")/screenshot.png}")
+OUT=$(realpath "${1:-$(dirname "$0")/../docs/screenshot.png}")
 cd "$(dirname "$0")/.."
 
 cargo build --release --bin pxlv --example sample_pictures
 TARGET=${CARGO_TARGET_DIR:-target}
 TMP=$(mktemp -d /tmp/pxlv-screenshot.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
-cp "$TARGET/release/pxlv" docs/screenshot.sh "$TMP"
+cp "$TARGET/release/pxlv" util/screenshot.sh "$TMP"
 "$TARGET/release/examples/sample_pictures" "$TMP/Pictures"
 
 unshare --user --map-root-user --mount \

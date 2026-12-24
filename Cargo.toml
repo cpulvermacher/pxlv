@@ -9,7 +9,7 @@ readme = "README.md"
 license = "MIT"
 keywords = ["image-viewer", "thumbnails", "egui", "wayland", "x11"]
 categories = ["multimedia::images"]
-exclude = ["/.github", "/CLAUDE.md", "/docs", "/examples"]
+exclude = ["/.github", "/CLAUDE.md", "/docs", "/util"]
 
 [package.metadata.deb]
 maintainer = "cpulvermacher <cpulvermacher@users.noreply.github.com>"
@@ -68,3 +68,8 @@ debug = false
 
 [dev-dependencies]
 egui_kittest = "0.37"
+
+# An example so it can use the dependencies; run by util/screenshot.sh.
+[[example]]
+name = "sample_pictures"
+path = "util/sample_pictures.rs"
