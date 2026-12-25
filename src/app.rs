@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::Receiver;
 use egui::{AtomExt as _, DragAndDrop, Key, Modifiers, Popup};
 
 use crate::commands::{self, Cmd, Menu};
@@ -10,8 +11,9 @@ use crate::fileops::{self, DragFiles, OpJob, OpKind, OpResult};
 use crate::grid::{GridState, grid_ui};
 use crate::help;
 use crate::marks::Marks;
+use crate::openwith::{self, Application, Opened, Stamps};
 use crate::scan::{Listing, ScanJob, Sort, SortKey};
-use crate::store::{FullEntry, FullStore, ThumbStore, key_for};
+use crate::store::{FullEntry, FullStore, ThumbStore, key_for, key_for_path};
 use crate::thumbs::{Flavor, ThumbCache};
 use crate::tree::DirTree;
 use crate::viewer::{FitMode, Mode, ViewerState, ZoomReq};
@@ -40,6 +42,14 @@ enum Dialog {
     ConfirmDelete {
         items: Vec<(usize, PathBuf)>,
         listing_id: u64,
+    },
+    OpenWith {
+        files: Vec<PathBuf>,
+        /// `None` until they are found.
+        apps: Option<Vec<Application>>,
+        rx: Receiver<Vec<Application>>,
+        /// Chosen application; stays open to confirm many starts.
+        chosen: Option<usize>,
     },
     Help,
     Settings,
@@ -150,6 +160,13 @@ pub struct App {
     /// What Ctrl+Z undoes: the last move, trash or rename.
     undo: Option<UndoRecord>,
     dialog: Dialog,
+    /// Where "Open with…" looks up applications.
+    open_env: openwith::Env,
+    opening: Vec<Receiver<Opened>>,
+    /// Files opened in other applications, to notice when they change.
+    opened: Stamps,
+    changed: Option<Receiver<Stamps>>,
+    had_focus: bool,
     recent_targets: Vec<PathBuf>,
     /// Recently opened directories, most recent first (path bar dropdown).
     recent_dirs: Vec<PathBuf>,
@@ -205,6 +222,8 @@ impl Default for Settings {
 const SETTINGS_KEY: &str = "settings";
 /// How many recent directories the path bar dropdown remembers.
 const RECENT_DIRS: usize = 15;
+/// "Open with…" asks before starting more processes than this.
+const MAX_STARTS: usize = 10;
 
 impl App {
     fn settings(&self) -> Settings {
@@ -303,6 +322,11 @@ impl App {
             op: None,
             undo: None,
             dialog: Dialog::None,
+            open_env: openwith::Env::current(),
+            opening: vec![],
+            opened: Stamps::new(),
+            changed: None,
+            had_focus: true,
             // Drop move targets that no longer exist (a few stats, once).
             recent_targets: settings
                 .recent_targets
@@ -691,6 +715,86 @@ impl App {
         };
     }
 
+    fn open_with_dialog(&mut self) {
+        let files: Vec<PathBuf> = self.targets().into_iter().map(|(_, p)| p).collect();
+        if files.is_empty() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let samples = openwith::samples(files.iter());
+        self.dialog = Dialog::OpenWith {
+            files,
+            apps: None,
+            rx: openwith::find(self.open_env.clone(), samples, move || {
+                ctx.request_repaint()
+            }),
+            chosen: None,
+        };
+    }
+
+    fn open_with(&mut self, app: Application, files: Vec<PathBuf>) {
+        let ctx = self.ctx.clone();
+        self.opening
+            .push(openwith::open(app, files, move || ctx.request_repaint()));
+    }
+
+    fn poll_opened(&mut self) {
+        let mut done = vec![];
+        self.opening.retain(|rx| match rx.try_recv() {
+            Ok(o) => {
+                done.push(o);
+                false
+            }
+            Err(e) => e.is_empty(),
+        });
+        for o in done {
+            // Keep older stamps: such a change hasn't been noticed yet.
+            for (path, stamp) in o.stamps {
+                self.opened.entry(path).or_insert(stamp);
+            }
+            if let Err(e) = o.result {
+                self.message = Some(Message {
+                    text: format!("Could not open {}: {e}", o.app),
+                    details: vec![],
+                    error: true,
+                    at: Instant::now(),
+                });
+            }
+        }
+    }
+
+    /// Reload files that another application changed, when returning to pxlv.
+    fn poll_changed(&mut self, ctx: &egui::Context) {
+        let focus = ctx.input(|i| i.focused);
+        if focus && !self.had_focus && !self.opened.is_empty() {
+            let (ctx, cache) = (ctx.clone(), self.thumbs.cache());
+            self.changed = Some(openwith::find_changed(
+                self.opened.clone(),
+                move |p| cache.remove(p),
+                move || ctx.request_repaint(),
+            ));
+        }
+        self.had_focus = focus;
+        let Some(changed) = self.changed.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.changed = None;
+        if changed.is_empty() {
+            return;
+        }
+        for path in changed.keys() {
+            let key = key_for_path(path);
+            self.thumbs.forget(key);
+            self.full.forget(key);
+            if let Some(dir) = path.parent() {
+                self.tree.forget_thumb(dir);
+            }
+        }
+        self.opened.extend(changed);
+        self.date_cache = None;
+        self.count_sizes();
+    }
+
     fn open_rename_dialog(&mut self) {
         let items = self.targets();
         let text = match items.as_slice() {
@@ -1005,6 +1109,123 @@ impl App {
                 } else if !close && !modal.should_close() {
                     self.dialog = Dialog::ConfirmDelete { items, listing_id };
                 }
+            }
+            Dialog::OpenWith {
+                files,
+                mut apps,
+                rx,
+                mut chosen,
+            } => {
+                let searching = apps.is_none();
+                if searching {
+                    apps = rx.try_recv().ok();
+                }
+                let n = files.len();
+                let starts = |i: usize| {
+                    let app = apps.as_ref().and_then(|a| a.get(i));
+                    app.map_or(0, |a| a.launcher.starts(n))
+                };
+                let mut confirmed = false;
+                let mut close = false;
+                let modal =
+                    egui::Modal::new(egui::Id::unique("open_with_dialog")).show(ctx, |ui| {
+                        ui.set_width(420.0);
+                        let what = if n == 1 {
+                            files[0].file_name().unwrap_or_default().to_string_lossy()
+                        } else {
+                            format!("{} files", fmt_n(n)).into()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("Open {what} with")).heading(),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(6.0);
+                        let ask = chosen.filter(|&i| starts(i) > MAX_STARTS);
+                        if let (Some(i), Some(apps)) = (ask, &apps) {
+                            ui.label(format!(
+                                "{} opens one file at a time and would be started {} times.",
+                                apps[i].name,
+                                fmt_n(starts(i))
+                            ));
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                confirmed = ui.button("Start anyway").clicked();
+                                close = ui.button("Cancel").clicked();
+                            });
+                            return;
+                        }
+                        // Keys count even before the applications are listed.
+                        const DIGITS: [Key; 9] = [
+                            Key::Num1,
+                            Key::Num2,
+                            Key::Num3,
+                            Key::Num4,
+                            Key::Num5,
+                            Key::Num6,
+                            Key::Num7,
+                            Key::Num8,
+                            Key::Num9,
+                        ];
+                        for (i, k) in DIGITS.into_iter().enumerate() {
+                            if ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, k)) {
+                                chosen = Some(i);
+                            }
+                        }
+                        if searching && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            chosen = Some(0);
+                        }
+                        match &apps {
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Looking for applications…");
+                                });
+                            }
+                            Some(apps) if apps.is_empty() => {
+                                ui.label("No application found for these files");
+                            }
+                            Some(apps) => {
+                                let max_h = (ctx.content_rect().height() - 160.0).max(100.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(max_h)
+                                    .show(ui, |ui| {
+                                        for (i, app) in apps.iter().enumerate() {
+                                            let r = app_row(ui, i, app);
+                                            if searching && i == 0 {
+                                                r.request_focus();
+                                            }
+                                            if r.gained_focus() {
+                                                r.scroll_to_me(None);
+                                            }
+                                            if r.clicked() {
+                                                chosen = Some(i);
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                        ui.add_space(8.0);
+                        close = ui.button("Cancel").clicked();
+                    });
+                if close || modal.should_close() {
+                    return;
+                }
+                if let (Some(i), Some(list)) = (chosen, &mut apps) {
+                    if i >= list.len() {
+                        chosen = None;
+                    } else if confirmed || list[i].launcher.starts(n) <= MAX_STARTS {
+                        self.open_with(list.swap_remove(i), files);
+                        return;
+                    }
+                }
+                self.dialog = Dialog::OpenWith {
+                    files,
+                    apps,
+                    rx,
+                    chosen,
+                };
             }
             Dialog::Help => {
                 let mut close = false;
@@ -1348,6 +1569,7 @@ impl App {
         if self.marks.len() > 1 {
             let n = fmt_n(self.marks.len());
             match c.cmd {
+                Cmd::OpenWith => return format!("Open {n} files with…"),
                 Cmd::MoveTo => return format!("Move {n} files to folder…"),
                 Cmd::CopyTo => return format!("Copy {n} files to folder…"),
                 Cmd::Rename => return format!("Rename {n} files…"),
@@ -1361,7 +1583,7 @@ impl App {
 
     fn enabled(&self, cmd: Cmd) -> bool {
         match cmd {
-            Cmd::MoveTo | Cmd::CopyTo | Cmd::Rename | Cmd::Trash | Cmd::Delete => {
+            Cmd::OpenWith | Cmd::MoveTo | Cmd::CopyTo | Cmd::Rename | Cmd::Trash | Cmd::Delete => {
                 !self.listing.is_empty()
             }
             Cmd::Undo => self.undo.is_some() && self.op.is_none(),
@@ -1389,6 +1611,7 @@ impl App {
 
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
         match cmd {
+            Cmd::OpenWith => self.open_with_dialog(),
             Cmd::MoveTo => self.open_move_dialog(false),
             Cmd::CopyTo => self.open_move_dialog(true),
             Cmd::Rename => self.open_rename_dialog(),
@@ -2027,6 +2250,30 @@ impl App {
     }
 }
 
+/// A row of the "Open with…" list.
+fn app_row(ui: &mut egui::Ui, i: usize, app: &Application) -> egui::Response {
+    let key = if i < 9 {
+        format!("{}", i + 1)
+    } else {
+        String::new()
+    };
+    let row_h = ui.text_style_height(&egui::TextStyle::Button);
+    let key = egui::RichText::new(key)
+        .monospace()
+        .strong()
+        .atom_size(egui::vec2(14.0, row_h));
+    let mut button = egui::Button::new((key, app.name.as_str()))
+        .frame_when_inactive(false)
+        .truncate()
+        .min_size(egui::vec2(ui.available_width(), 0.0));
+    if app.default {
+        button = button.shortcut_text("default");
+    }
+    let r = ui.add(button);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &app.name));
+    r
+}
+
 fn recent_popup_id() -> egui::Id {
     egui::Id::unique("recent_dirs")
 }
@@ -2110,6 +2357,8 @@ impl App {
         self.poll_scan();
         self.poll_sizes();
         self.poll_op();
+        self.poll_opened();
+        self.poll_changed(&ctx);
         self.thumbs.poll(&ctx);
         self.full.poll(&ctx);
         self.handle_keys(&ctx);

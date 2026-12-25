@@ -8,6 +8,7 @@ mod grid;
 mod help;
 mod marks;
 mod natsort;
+mod openwith;
 mod pool;
 mod scan;
 mod sizes;

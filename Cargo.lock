@@ -2406,6 +2406,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 name = "pxlv"
 version = "0.17.0"
 dependencies = [
+ "block2 0.6.2",
  "crossbeam-channel",
  "dirs",
  "eframe",
@@ -2416,6 +2417,8 @@ dependencies = [
  "libc",
  "lru",
  "md-5",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "parking_lot 0.13.0",
  "percent-encoding",

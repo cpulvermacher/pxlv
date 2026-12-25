@@ -259,6 +259,12 @@ impl DirTree {
         }
     }
 
+    /// Find the thumbnail of `dir` again.
+    pub fn forget_thumb(&mut self, dir: &Path) {
+        self.thumbs.done.remove(&path_key(dir));
+        self.thumbs.sig.clear();
+    }
+
     pub fn reload(&mut self) {
         let root = Node {
             name: "/".into(),
