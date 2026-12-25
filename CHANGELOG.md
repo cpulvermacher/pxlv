@@ -1,7 +1,8 @@
 # Change Log
 
-## [Unreleased]
+## [0.17.0]
 - Copy, cut and paste in text fields, e.g. the path field (Ctrl+L)
+- Faster switching between large images
 
 ## [0.16.1]
 - File operations moved from Files to a new Edit menu (`E`), e.g. `E` `M` to move files

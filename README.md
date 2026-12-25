@@ -114,11 +114,10 @@ commands also have a direct key.
   scaling (1/2, 1/4 or 1/8), then Lanczos-resized with SIMD.
 - **Full images**: two loader threads decode the current image and preload
   its neighbours (next, previous and the one after next; in stream mode the
-  visible images, two below and one above). Images are uploaded as a mip
-  pyramid built on the worker threads (egui-wgpu has no mipmaps), so
-  downscaled photos don't alias. GPU memory has a 1 GiB LRU budget. With
-  Preview on, the thumbnail is shown as a preview while the full image
-  decodes.
+  visible images, two below and one above) at the size they are shown at.
+  Full resolution follows after a moment or when zooming in. GPU memory has a
+  1 GiB LRU budget. With Preview on, the thumbnail is shown as a preview while
+  the full image decodes.
 
 
 Debug: `PXLV_DEBUG=1` shows UI frame times and the scan time in the status bar.
