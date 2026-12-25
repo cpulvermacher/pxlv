@@ -29,7 +29,7 @@ assets = [
 [dependencies]
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "persistence", "system_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "wgpu", "default_fonts", "persistence", "system_fonts"] }
 egui = { version = "0.37.0", default-features = false }
 fast_image_resize = "6.2.0"
 image = { version = "0.25.10", default-features = false, features = ["avif-native", "bmp", "gif", "jpeg", "png", "tiff", "webp"] }
