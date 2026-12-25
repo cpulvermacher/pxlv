@@ -48,8 +48,9 @@ enum Dialog {
         /// `None` until they are found.
         apps: Option<Vec<Application>>,
         rx: Receiver<Vec<Application>>,
-        /// Chosen application; stays open to confirm many starts.
         chosen: Option<usize>,
+        /// Number of processes, to confirm before starting that many.
+        ask: Option<usize>,
     },
     Help,
     Settings,
@@ -164,7 +165,7 @@ pub struct App {
     open_env: openwith::Env,
     opening: Vec<Receiver<Opened>>,
     /// Files opened in other applications, to notice when they change.
-    opened: Stamps,
+    opened: Arc<Stamps>,
     changed: Option<Receiver<Stamps>>,
     had_focus: bool,
     recent_targets: Vec<PathBuf>,
@@ -324,7 +325,7 @@ impl App {
             dialog: Dialog::None,
             open_env: openwith::Env::current(),
             opening: vec![],
-            opened: Stamps::new(),
+            opened: Arc::default(),
             changed: None,
             had_focus: true,
             // Drop move targets that no longer exist (a few stats, once).
@@ -359,6 +360,8 @@ impl App {
 
     fn navigate(&mut self, dir: PathBuf, select: Option<PathBuf>) {
         let dir = std::path::absolute(&dir).unwrap_or(dir);
+        // Without a trailing slash.
+        let dir: PathBuf = dir.components().collect();
         self.path_edit = dir.display().to_string();
         self.tree.reveal(&dir);
         self.dir = dir;
@@ -433,6 +436,7 @@ impl App {
             self.recent_dirs.truncate(RECENT_DIRS);
         }
         self.listing = Arc::new(listing);
+        self.date_cache = None;
         self.count_sizes();
         self.select(sel);
         // Shift+navigation extends from the selected file (e.g. one opened
@@ -729,6 +733,7 @@ impl App {
                 ctx.request_repaint()
             }),
             chosen: None,
+            ask: None,
         };
     }
 
@@ -748,9 +753,13 @@ impl App {
             Err(e) => e.is_empty(),
         });
         for o in done {
+            let opened = Arc::make_mut(&mut self.opened);
+            if opened.len() + o.stamps.len() > openwith::MAX_WATCHED {
+                opened.clear();
+            }
             // Keep older stamps: such a change hasn't been noticed yet.
             for (path, stamp) in o.stamps {
-                self.opened.entry(path).or_insert(stamp);
+                opened.entry(path).or_insert(stamp);
             }
             if let Err(e) = o.result {
                 self.message = Some(Message {
@@ -765,8 +774,13 @@ impl App {
 
     /// Reload files that another application changed, when returning to pxlv.
     fn poll_changed(&mut self, ctx: &egui::Context) {
-        let focus = ctx.input(|i| i.focused);
-        if focus && !self.had_focus && !self.opened.is_empty() {
+        // No frames run while the window is hidden, so losing the focus may
+        // go unseen: look for the event as well.
+        let (focus, gained) = ctx.input(|i| {
+            let event = egui::Event::WindowFocused(true);
+            (i.focused, i.events.contains(&event))
+        });
+        if focus && (gained || !self.had_focus) && !self.opened.is_empty() {
             let (ctx, cache) = (ctx.clone(), self.thumbs.cache());
             self.changed = Some(openwith::find_changed(
                 self.opened.clone(),
@@ -778,10 +792,7 @@ impl App {
         let Some(changed) = self.changed.as_ref().and_then(|rx| rx.try_recv().ok()) else {
             return;
         };
-        self.changed = None;
-        if changed.is_empty() {
-            return;
-        }
+        ctx.request_repaint(); // there may be more
         for path in changed.keys() {
             let key = key_for_path(path);
             self.thumbs.forget(key);
@@ -790,9 +801,13 @@ impl App {
                 self.tree.forget_thumb(dir);
             }
         }
-        self.opened.extend(changed);
+        Arc::make_mut(&mut self.opened).extend(changed);
         self.date_cache = None;
-        self.count_sizes();
+        if self.sort.key == SortKey::Date {
+            self.rescan();
+        } else {
+            self.count_sizes();
+        }
     }
 
     fn open_rename_dialog(&mut self) {
@@ -1115,16 +1130,13 @@ impl App {
                 mut apps,
                 rx,
                 mut chosen,
+                mut ask,
             } => {
                 let searching = apps.is_none();
                 if searching {
                     apps = rx.try_recv().ok();
                 }
                 let n = files.len();
-                let starts = |i: usize| {
-                    let app = apps.as_ref().and_then(|a| a.get(i));
-                    app.map_or(0, |a| a.launcher.starts(n))
-                };
                 let mut confirmed = false;
                 let mut close = false;
                 let modal =
@@ -1142,12 +1154,11 @@ impl App {
                             .truncate(),
                         );
                         ui.add_space(6.0);
-                        let ask = chosen.filter(|&i| starts(i) > MAX_STARTS);
-                        if let (Some(i), Some(apps)) = (ask, &apps) {
+                        if let (Some(i), Some(starts), Some(apps)) = (chosen, ask, &apps) {
                             ui.label(format!(
-                                "{} opens one file at a time and would be started {} times.",
+                                "{} would be started {} times for these files.",
                                 apps[i].name,
-                                fmt_n(starts(i))
+                                fmt_n(starts)
                             ));
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
@@ -1215,9 +1226,13 @@ impl App {
                 if let (Some(i), Some(list)) = (chosen, &mut apps) {
                     if i >= list.len() {
                         chosen = None;
-                    } else if confirmed || list[i].launcher.starts(n) <= MAX_STARTS {
-                        self.open_with(list.swap_remove(i), files);
-                        return;
+                    } else if ask.is_none() || confirmed {
+                        let starts = list[i].launcher.starts(&files);
+                        if confirmed || starts <= MAX_STARTS {
+                            self.open_with(list.swap_remove(i), files);
+                            return;
+                        }
+                        ask = Some(starts);
                     }
                 }
                 self.dialog = Dialog::OpenWith {
@@ -1225,6 +1240,7 @@ impl App {
                     apps,
                     rx,
                     chosen,
+                    ask,
                 };
             }
             Dialog::Help => {
@@ -1559,6 +1575,8 @@ impl App {
             if r.clicked() {
                 run = Some(c.cmd);
                 ui.close(); // Enter doesn't close popups by itself
+                // Not for the dialog this may open.
+                ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
             }
         }
         run

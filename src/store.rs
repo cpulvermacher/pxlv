@@ -4,7 +4,7 @@
 //! finished `ColorImage`s to egui, and limits how many it uploads per frame so
 //! scrolling never stutters.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
@@ -49,13 +49,33 @@ pub struct Thumb {
     pub size: [usize; 2],
 }
 
-type ThumbMsg = (Flavor, Option<ColorImage>);
+struct ThumbMsg {
+    key: u64,
+    generation: u64,
+    flavor: Flavor,
+    img: Option<ColorImage>,
+}
+
+/// How often each image was forgotten because its file changed. Results of
+/// jobs from before that are dropped.
+#[derive(Default)]
+struct Generations(HashMap<u64, u64>);
+
+impl Generations {
+    fn get(&self, key: u64) -> u64 {
+        self.0.get(&key).copied().unwrap_or(0)
+    }
+    fn next(&mut self, key: u64) {
+        *self.0.entry(key).or_default() += 1;
+    }
+}
 
 pub struct ThumbStore {
     pool: Pool<ThumbMsg>,
     cache: Arc<ThumbCache>,
     tex: LruCache<u64, Thumb>,
     failed: HashSet<u64>,
+    generations: Generations,
     pub flavor: Flavor,
     sig: Option<(u64, usize, usize, Flavor)>,
 }
@@ -72,6 +92,7 @@ impl ThumbStore {
             cache: Arc::new(cache),
             tex: LruCache::new(NonZeroUsize::new(3000).unwrap()),
             failed: HashSet::new(),
+            generations: Generations::default(),
             flavor: Flavor::Normal,
             sig: None,
         }
@@ -93,8 +114,14 @@ impl ThumbStore {
     /// Upload finished thumbnails, within a small per-frame time budget.
     pub fn poll(&mut self, ctx: &egui::Context) {
         let t0 = Instant::now();
-        while let Ok((key, (flavor, img))) = self.pool.rx.try_recv() {
-            if flavor != self.flavor {
+        while let Ok((_, msg)) = self.pool.rx.try_recv() {
+            let ThumbMsg {
+                key,
+                generation,
+                flavor,
+                img,
+            } = msg;
+            if flavor != self.flavor || generation != self.generations.get(key) {
                 continue;
             }
             match img {
@@ -124,6 +151,7 @@ impl ThumbStore {
     pub fn forget(&mut self, key: u64) {
         self.tex.pop(&key);
         self.failed.remove(&key);
+        self.generations.next(key);
         self.sig = None;
     }
     pub fn is_failed(&self, key: u64) -> bool {
@@ -156,11 +184,19 @@ impl ThumbStore {
             }
             let path: PathBuf = listing.path(i);
             let cache = self.cache.clone();
+            let generation = self.generations.get(key);
+            // Another job than one still running for the old file.
+            let id = key.wrapping_add(generation);
             jobs.push((
-                key,
-                Box::new(move || match cache.get(&path, flavor) {
-                    ThumbOutcome::Ok(img) => (flavor, Some(to_color_image(img))),
-                    ThumbOutcome::Failed => (flavor, None),
+                id,
+                Box::new(move || ThumbMsg {
+                    key,
+                    generation,
+                    flavor,
+                    img: match cache.get(&path, flavor) {
+                        ThumbOutcome::Ok(img) => Some(to_color_image(img)),
+                        ThumbOutcome::Failed => None,
+                    },
                 }),
             ));
         }
@@ -247,6 +283,7 @@ struct Decoded {
 
 struct FullMsg {
     key: u64,
+    generation: u64,
     result: Result<Decoded, String>,
 }
 
@@ -266,6 +303,7 @@ pub struct FullRequest {
 pub struct FullStore {
     pool: Pool<FullMsg>,
     entries: LruCache<u64, FullEntry>,
+    generations: Generations,
     bytes: usize,
     budget: usize,
     max_tex: u32,
@@ -332,6 +370,7 @@ impl FullStore {
         FullStore {
             pool: Pool::new("image", 2, 0, move || c.request_repaint()),
             entries: LruCache::unbounded(),
+            generations: Generations::default(),
             bytes: 0,
             budget: 1024 << 20,
             max_tex,
@@ -342,10 +381,12 @@ impl FullStore {
 
     /// Upload at most one decoded image per frame (they can be large).
     pub fn poll(&mut self, ctx: &egui::Context) {
-        if let Ok((_, FullMsg { key, result })) = self.pool.rx.try_recv() {
+        if let Ok((_, msg)) = self.pool.rx.try_recv() {
             self.last = None;
-            self.insert(ctx, key, result);
-            self.evict();
+            if msg.generation == self.generations.get(msg.key) {
+                self.insert(ctx, msg.key, msg.result);
+                self.evict();
+            }
             if !self.pool.rx.is_empty() {
                 ctx.request_repaint();
             }
@@ -432,6 +473,7 @@ impl FullStore {
         if let Some(FullEntry::Ready(f)) = self.entries.pop(&key) {
             self.bytes -= f.bytes;
         }
+        self.generations.next(key);
         self.last = None;
     }
 
@@ -498,7 +540,8 @@ impl FullStore {
     /// another size while it is still being decoded.
     fn job(&self, listing: &Listing, i: usize, key: u64, target: Target) -> (u64, Job<FullMsg>) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut h);
+        let generation = self.generations.get(key);
+        (key, generation).hash(&mut h);
         match target {
             Target::Full => 0u8.hash(&mut h),
             Target::Fit(w, hh) => (1u8, w.to_bits(), hh.to_bits()).hash(&mut h),
@@ -508,6 +551,7 @@ impl FullStore {
         let max_tex = self.max_tex;
         let job: Job<FullMsg> = Box::new(move || FullMsg {
             key,
+            generation,
             result: load(&path, max_tex, target),
         });
         (h.finish(), job)

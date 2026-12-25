@@ -1088,9 +1088,90 @@ fn files_edited_elsewhere_are_reloaded() {
     wait(&mut h, "reload", |a| {
         width(a) == 100 && a.thumbs.peek(key).is_some_and(|t| t.size[1] < 30)
     });
-    // Unchanged since: nothing to reload.
-    focus(&mut h, false);
-    focus(&mut h, true);
-    wait(&mut h, "check", |a| a.changed.is_none());
-    assert_eq!(width(h.state()), 100);
+    // Hidden windows get no frame when they lose the focus. Sorted by date,
+    // the file also moves.
+    menu(&mut h, Key::S, Key::D);
+    wait(&mut h, "date scan", |a| a.scan.is_none());
+    write_jpeg(&f.dir().join("a.jpg"), 120, 20);
+    set_mtime(&f.dir().join("a.jpg"), 4_000_000_000);
+    h.event(egui::Event::WindowFocused(true));
+    wait(&mut h, "reload", |a| width(a) == 120 && a.scan.is_none());
+    assert_eq!(names(h.state())[4], "a.jpg");
+    assert_eq!(selected_name(h.state()), "a.jpg");
+    h.step();
+    let shown = h.state().date_cache.clone().unwrap().1;
+    assert_eq!(shown, fmt_time(4_000_000_000 * 1_000_000_000));
+}
+
+#[cfg(target_os = "linux")]
+fn set_mtime(path: &Path, secs: u64) {
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+#[test]
+fn trailing_slash_is_dropped() {
+    let f = Fixture::new("slash");
+    let mut dir = f.dir().into_os_string();
+    dir.push("/");
+    let h = f.harness(dir.into(), Settings::default());
+    let path = f.dir().join("a.jpg");
+    assert_eq!(key_for(&h.state().listing, 0), key_for_path(&path));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_with_from_menu_by_enter_shows_the_list() {
+    let f = Fixture::new("openwith-enter");
+    let apps = openwith::AppsFixture::new("enter");
+    let log = logging_app(&apps, "app", "%F");
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.state_mut().open_env = apps.env();
+    press(&mut h, Key::E);
+    h.step();
+    // Undo, the first entry, is disabled.
+    press(&mut h, Key::ArrowDown);
+    h.step();
+    press(&mut h, Key::Enter);
+    assert!(matches!(h.state().dialog, Dialog::OpenWith { .. }));
+    wait(&mut h, "list", |a| {
+        matches!(&a.dialog, Dialog::OpenWith { apps: Some(_), .. })
+    });
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(matches!(h.state().dialog, Dialog::OpenWith { .. }));
+    assert!(!log.exists());
+}
+
+#[test]
+fn results_for_the_old_file_are_dropped() {
+    let f = Fixture::new("stale");
+    let mut h = f.harness(f.dir(), Settings::default());
+    let key = key_for(&h.state().listing, 0);
+    wait(&mut h, "images", |a| {
+        a.full.peek(key).is_some() && a.thumbs.peek(key).is_some()
+    });
+    // Load again, and let the results wait in the queue.
+    h.state_mut().full.forget(key);
+    h.state_mut().thumbs.forget(key);
+    h.step();
+    let t = Instant::now();
+    while h.state().full.pending() + h.state().thumbs.pending() > 0 {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.state_mut().full.forget(key);
+    h.state_mut().thumbs.forget(key);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    for _ in 0..10 {
+        app.full.poll(&ctx);
+    }
+    app.thumbs.poll(&ctx);
+    assert!(app.full.peek(key).is_none() && app.thumbs.peek(key).is_none());
+    wait(&mut h, "images again", |a| {
+        a.full.peek(key).is_some() && a.thumbs.peek(key).is_some()
+    });
 }
