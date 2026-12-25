@@ -206,8 +206,10 @@ impl Full {
 
     /// Sharp enough for `target`, and not so large that it would alias.
     fn suits(&self, target: Target) -> bool {
-        let need = target.size(self.orig[0], self.orig[1]).0 as usize;
-        let have = self.levels[0].1[0];
+        // The long side: the short one can round to the same size.
+        let (w, h) = target.size(self.orig[0], self.orig[1]);
+        let need = w.max(h) as usize;
+        let have = self.levels[0].1[0].max(self.levels[0].1[1]);
         self.complete || ((have >= need || self.full_res) && have <= need * 2)
     }
 }
@@ -410,6 +412,11 @@ impl FullStore {
     }
 
     #[cfg(test)]
+    pub fn wanted(&self) -> usize {
+        self.wanted
+    }
+
+    #[cfg(test)]
     pub fn pending(&self) -> usize {
         self.pool.pending()
     }
@@ -454,6 +461,13 @@ impl FullStore {
         self.wanted = keys.len();
         self.last = Some((listing.id, req));
         self.pool.set_jobs(jobs);
+    }
+
+    /// Nothing is shown: drop queued images.
+    pub fn cancel(&mut self) {
+        self.pool.set_jobs([]);
+        self.last = None;
+        self.wanted = 0;
     }
 
     /// Pool jobs are keyed by image and target: an image can be needed at

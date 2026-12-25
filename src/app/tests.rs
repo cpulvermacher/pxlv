@@ -257,6 +257,21 @@ fn zooming_in_loads_full_resolution_at_once() {
 }
 
 #[test]
+fn empty_folder_drops_queued_images() {
+    let f = Fixture::new("empty");
+    let empty = f.root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let mut h = f.harness(f.dir(), Settings::default());
+    wait(&mut h, "requests", |a| a.full.wanted() > 0);
+    h.state_mut().navigate(empty, None);
+    wait(&mut h, "empty listing", |a| {
+        a.scan.is_none() && a.listing.is_empty()
+    });
+    h.step();
+    assert_eq!(h.state().full.wanted(), 0);
+}
+
+#[test]
 fn selection_keys() {
     let f = Fixture::new("marks");
     let mut h = f.harness(f.dir(), Settings::default());

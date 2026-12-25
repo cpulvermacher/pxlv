@@ -151,37 +151,33 @@ const MAX_PIXELS: usize = 128 << 20;
 const JPEG_SCAN_LIMIT: u32 = 500;
 
 /// DCT scale for decoding a `w` x `h` JPEG: the smallest of 1/8, 1/4, 1/2, 1
-/// whose long side is still at least `min_long` (1 if `min_long` is 0), made
-/// smaller as needed to stay within `MAX_PIXELS`. `None` if even 1/8 is too big.
-fn jpeg_scale(w: usize, h: usize, min_long: usize) -> Option<turbojpeg::ScalingFactor> {
+/// that is at least `min_w` x `min_h`, made smaller as needed to stay within
+/// `MAX_PIXELS`. `None` if even 1/8 is too big.
+fn jpeg_scale(w: usize, h: usize, (min_w, min_h): (u32, u32)) -> Option<turbojpeg::ScalingFactor> {
     let factors = [1, 2, 4, 8].map(|denom| turbojpeg::ScalingFactor::new(1, denom));
-    let mut idx = 0;
-    if min_long > 0 {
-        idx = (0..factors.len())
-            .rev()
-            .find(|&i| factors[i].scale(w.max(h)) >= min_long)
-            .unwrap_or(0);
-    }
+    let idx = (0..factors.len())
+        .rev()
+        .find(|&i| factors[i].scale(w) >= min_w as usize && factors[i].scale(h) >= min_h as usize)
+        .unwrap_or(0);
     factors[idx..]
         .iter()
         .copied()
         .find(|f| f.scale(w).saturating_mul(f.scale(h)) <= MAX_PIXELS)
 }
 
-/// Decode a JPEG with turbojpeg, choosing the smallest DCT scale whose output
-/// long side is still at least `min_long(width, height)` (0 = full size). Images
-/// over `MAX_PIXELS` are decoded at a smaller DCT scale. Returns the image
-/// and the JPEG's unscaled dimensions.
+/// Decode a JPEG with turbojpeg at the smallest DCT scale that covers the size
+/// `min_size(width, height)`. Images over `MAX_PIXELS` are decoded at a smaller
+/// DCT scale. Returns the image and the JPEG's unscaled dimensions.
 fn decode_jpeg_scaled(
     data: &[u8],
-    min_long: impl Fn(u32, u32) -> u32,
+    min_size: impl Fn(u32, u32) -> (u32, u32),
 ) -> Result<(RgbaImage, (u32, u32))> {
     let mut d = turbojpeg::Decompressor::new().map_err(|e| e.to_string())?;
     d.set_scan_limit(JPEG_SCAN_LIMIT)
         .map_err(|e| e.to_string())?;
     let header = d.read_header(data).map_err(|e| e.to_string())?;
-    let min_long = min_long(header.width as u32, header.height as u32) as usize;
-    let factor = jpeg_scale(header.width, header.height, min_long)
+    let min_size = min_size(header.width as u32, header.height as u32);
+    let factor = jpeg_scale(header.width, header.height, min_size)
         .ok_or_else(|| format!("image too large ({} x {})", header.width, header.height))?;
     d.set_scaling_factor(factor).map_err(|e| e.to_string())?;
     let scaled = header.scaled(factor);
@@ -215,15 +211,11 @@ fn decode_generic(data: &[u8]) -> Result<(RgbaImage, Orientation)> {
     Ok((img.into_rgba8(), orientation))
 }
 
-/// Decode with orientation applied. `min_long` maps the image dimensions
-/// (after orientation) to the long side needed, for formats that support cheap
-/// reduced-size decoding (0 = full size). Also returns the
+/// Decode with orientation applied. Formats that support cheap reduced-size
+/// decoding are only decoded at a size that covers `target`. Also returns the
 /// original dimensions (after orientation), which can be larger than the
 /// image if it was decoded at a reduced scale.
-fn decode_oriented(
-    data: &[u8],
-    min_long: impl Fn(u32, u32) -> u32,
-) -> Result<(RgbaImage, (u32, u32))> {
+fn decode_oriented(data: &[u8], target: Target) -> Result<(RgbaImage, (u32, u32))> {
     let (img, orig, orientation) = if is_jpeg(data) {
         let o = jpeg_orientation(data);
         let swap = matches!(
@@ -233,8 +225,15 @@ fn decode_oriented(
                 | Orientation::Rotate90FlipH
                 | Orientation::Rotate270FlipH
         );
-        let min_long = |w, h| if swap { min_long(h, w) } else { min_long(w, h) };
-        match decode_jpeg_scaled(data, min_long) {
+        let min_size = |w, h| {
+            if swap {
+                let (th, tw) = target.size(h, w);
+                (tw, th)
+            } else {
+                target.size(w, h)
+            }
+        };
+        match decode_jpeg_scaled(data, min_size) {
             Ok((img, orig)) => (img, orig, o),
             // Fall back to the pure-Rust decoder for odd JPEGs (e.g. CMYK quirks).
             Err(_) => {
@@ -292,21 +291,19 @@ fn resize(img: RgbaImage, nw: u32, nh: u32) -> Result<RgbaImage> {
 
 /// Decode an image to fit within `size` x `size` (for thumbnails).
 pub fn decode_thumbnail(data: &[u8], size: u32) -> Result<Rgba> {
-    // JPEG: decode at the smallest DCT scale whose long side is still >= size,
-    // then let fit_within do a high-quality final resize.
-    let (img, _) = decode_oriented(data, |_, _| size)?;
+    // JPEG: decode at the smallest DCT scale that is still large enough, then
+    // let fit_within do a high-quality final resize.
+    let (img, _) = decode_oriented(data, Target::Fit(size as f32, size as f32))?;
     Ok(Rgba::from_image(fit_within(img, size, size)?))
 }
 
 /// Decode an image at the size `target` needs (bounded by `max_dim`, typically
 /// the GPU texture limit, and by `MAX_PIXELS`).
 pub fn decode_view(data: &[u8], max_dim: u32, target: Target) -> Result<Decoded> {
-    let (img, (ow, oh)) = decode_oriented(data, |w, h| {
-        let (tw, th) = target.size(w, h);
-        tw.max(th)
-    })?;
+    let (img, (ow, oh)) = decode_oriented(data, target)?;
     let (tw, th) = target.size(ow, oh);
-    let limited = tw > img.width() || tw.max(th) > max_dim;
+    // A decoder or texture limit, so this is all there is.
+    let limited = tw > img.width() || th > img.height() || tw.max(th) > max_dim;
     let img = if limited {
         fit_within(img, max_dim, max_dim)?
     } else if (tw, th) != img.dimensions() {
@@ -322,7 +319,7 @@ pub fn decode_view(data: &[u8], max_dim: u32, target: Target) -> Result<Decoded>
     };
     Ok(Decoded {
         image: Rgba::from_image(img),
-        full_res: limited || tw == ow,
+        full_res: limited || (tw, th) == (ow, oh),
         orig_width: ow,
         orig_height: oh,
         frames,
@@ -351,11 +348,19 @@ mod tests {
 
     #[test]
     fn jpeg_scale_respects_pixel_budget() {
-        let denom = |w, h, min| jpeg_scale(w, h, min).map(|f| f.denom());
+        let denom = |w: usize, h: usize, min: u32| {
+            let target = match min {
+                0 => Target::Full,
+                _ => Target::Fit(min as f32, min as f32),
+            };
+            jpeg_scale(w, h, target.size(w as u32, h as u32)).map(|f| f.denom())
+        };
         assert_eq!(denom(4000, 3000, 0), Some(1));
         assert_eq!(denom(4000, 3000, 128), Some(8));
         assert_eq!(denom(4000, 3000, 1000), Some(4));
         assert_eq!(denom(4000, 3000, 1001), Some(2));
+        // Both sides count: 1/2 is only 500 wide.
+        assert_eq!(jpeg_scale(1000, 1501, (501, 751)).unwrap().denom(), 1);
         // 20000 x 20000 = 400 Mpx: full decodes drop to 1/2 (100 Mpx).
         assert_eq!(denom(20000, 20000, 0), Some(2));
         // Largest possible JPEG header.
@@ -455,6 +460,24 @@ mod tests {
             let d = decode_view(data, 400, Target::Scale(0.9)).unwrap();
             assert_eq!(d.image.width.max(d.image.height), 400);
             assert!(d.full_res);
+        }
+    }
+
+    #[test]
+    fn reduced_is_not_full_res() {
+        for (w, h, z) in [
+            // Half size is 500 x 751, 1 px narrower than needed.
+            (1000, 1501, 0.5006),
+            // Reduced in height only.
+            (200, 3000, 0.999),
+        ] {
+            let img = RgbaImage::from_pixel(w, h, image::Rgba([90, 90, 90, 255]));
+            let target = Target::Scale(z);
+            for fmt in [image::ImageFormat::Jpeg, image::ImageFormat::Png] {
+                let d = decode_view(&encode(&img, fmt), 16384, target).unwrap();
+                assert_eq!((d.image.width, d.image.height), target.size(w, h));
+                assert!(!d.full_res, "{w} x {h} {fmt:?}");
+            }
         }
     }
 

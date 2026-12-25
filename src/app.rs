@@ -2225,18 +2225,17 @@ impl App {
 
         // Thumbnails: grid first; in fullscreen, those near the current image
         // (used as instant previews while the full image decodes).
-        if !listing.is_empty() {
-            if self.fullscreen || grid_order.is_empty() {
-                let s = self.selected;
-                let lo = s.saturating_sub(8);
-                let hi = (s + 16).min(listing.len());
-                grid_order = (s..hi).chain((lo..s).rev()).collect();
-                grid_visible = (lo, hi);
-            }
-            self.thumbs.request(&listing, &grid_order, grid_visible);
-            if let Some(req) = wanted {
-                self.full.request(&listing, req);
-            }
+        if !listing.is_empty() && (self.fullscreen || grid_order.is_empty()) {
+            let s = self.selected;
+            let lo = s.saturating_sub(8);
+            let hi = (s + 16).min(listing.len());
+            grid_order = (s..hi).chain((lo..s).rev()).collect();
+            grid_visible = (lo, hi);
+        }
+        self.thumbs.request(&listing, &grid_order, grid_visible);
+        match wanted {
+            Some(req) => self.full.request(&listing, req),
+            None => self.full.cancel(),
         }
         if self.scan.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
