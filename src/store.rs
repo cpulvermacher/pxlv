@@ -22,9 +22,19 @@ use crate::thumbs::{Flavor, ThumbCache, ThumbOutcome};
 
 /// Stable key for an image: hash of its full path.
 pub fn key_for(listing: &Listing, i: usize) -> u64 {
+    key(listing.dir(i), listing.name_bytes(i))
+}
+
+/// The same for a full path.
+pub fn key_for_path(path: &Path) -> u64 {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    key(dir, path.file_name().unwrap_or_default().as_bytes())
+}
+
+fn key(dir: &Path, name: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    listing.dir(i).as_os_str().as_bytes().hash(&mut h);
-    listing.name_bytes(i).hash(&mut h);
+    dir.as_os_str().as_bytes().hash(&mut h);
+    name.hash(&mut h);
     h.finish()
 }
 
@@ -109,6 +119,12 @@ impl ThumbStore {
     }
     pub fn peek(&self, key: u64) -> Option<&Thumb> {
         self.tex.peek(&key)
+    }
+    /// Load it again when it is next needed (the file changed).
+    pub fn forget(&mut self, key: u64) {
+        self.tex.pop(&key);
+        self.failed.remove(&key);
+        self.sig = None;
     }
     pub fn is_failed(&self, key: u64) -> bool {
         self.failed.contains(&key)
@@ -409,6 +425,14 @@ impl FullStore {
     }
     pub fn peek(&self, key: u64) -> Option<&FullEntry> {
         self.entries.peek(&key)
+    }
+
+    /// Load it again when it is next needed (the file changed).
+    pub fn forget(&mut self, key: u64) {
+        if let Some(FullEntry::Ready(f)) = self.entries.pop(&key) {
+            self.bytes -= f.bytes;
+        }
+        self.last = None;
     }
 
     #[cfg(test)]

@@ -1,6 +1,7 @@
 # Change Log
 
 ## [0.17.0]
+- Open with… (`E` `O`): open files in another application; edited files are reloaded when you return
 - Copy, cut and paste in text fields, e.g. the path field (Ctrl+L)
 - Faster switching between large images
 

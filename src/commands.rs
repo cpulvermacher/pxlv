@@ -6,6 +6,7 @@ use egui::{Key, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
+    OpenWith,
     MoveTo,
     CopyTo,
     Rename,
@@ -164,6 +165,7 @@ pub const SECTIONS: &[Section] = &[
         menu: Some(Menu::Edit),
         commands: &[
             entry(Cmd::Undo, "Undo", (NONE, Key::U), &[(COMMAND, Key::Z)]),
+            entry(Cmd::OpenWith, "Open with…", (NONE, Key::O), &[]),
             entry(Cmd::MoveTo, "Move to folder…", (NONE, Key::M), &[]),
             entry(Cmd::CopyTo, "Copy to folder…", (NONE, Key::C), &[]),
             entry(Cmd::Rename, "Rename…", (NONE, Key::R), &[]),

@@ -922,3 +922,175 @@ fn file_menu() {
     menu(&mut h, Key::E, Key::A);
     assert_eq!(h.state().marks.len(), 6);
 }
+
+/// An application that appends its arguments to `log`.
+#[cfg(target_os = "linux")]
+fn logging_app(apps: &openwith::AppsFixture, id: &str, code: &str) -> PathBuf {
+    let log = apps.root.join(format!("{id}.log"));
+    let script = apps.root.join("bin").join(id);
+    let text = format!("echo \"$@\" >> '{}'\n", log.display());
+    std::fs::write(&script, text).unwrap();
+    apps.app(
+        &format!("sys/applications/{id}.desktop"),
+        id,
+        &format!("sh {} {code}", script.display()),
+        "image/jpeg",
+    );
+    log
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_lines(log: &Path, n: usize) -> Vec<String> {
+    let t = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if text.lines().count() >= n {
+            return text.lines().map(str::to_string).collect();
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{n} lines: {text}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_with() {
+    let f = Fixture::new("openwith");
+    let apps = openwith::AppsFixture::new("ui");
+    let first = logging_app(&apps, "first", "%F");
+    let second = logging_app(&apps, "second", "%f");
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.state_mut().open_env = apps.env();
+    let path = |n: &str| f.dir().join(n).display().to_string();
+    let listed = |a: &App| matches!(&a.dialog, Dialog::OpenWith { apps: Some(_), .. });
+    let closed = |a: &App| matches!(a.dialog, Dialog::None);
+
+    // All keys in one frame: the default application.
+    for k in [Key::E, Key::O, Key::Enter] {
+        h.key_press(k);
+    }
+    wait(&mut h, "start", closed);
+    assert_eq!(wait_for_lines(&first, 1), [path("a.jpg")]);
+
+    // By number, one process per file.
+    press_mod(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+    menu(&mut h, Key::E, Key::O);
+    wait(&mut h, "list", listed);
+    h.get_by_label("Open 2 files with");
+    press(&mut h, Key::Num9); // no such entry
+    assert!(listed(h.state()));
+    press(&mut h, Key::Num2);
+    wait(&mut h, "start", closed);
+    let mut lines = wait_for_lines(&second, 2);
+    lines.sort();
+    assert_eq!(lines, [path("a.jpg"), path("b.jpg")]);
+
+    // With the arrow keys, also in fullscreen.
+    press(&mut h, Key::Escape);
+    press(&mut h, Key::Enter);
+    assert!(h.state().fullscreen);
+    menu(&mut h, Key::E, Key::O);
+    wait(&mut h, "list", listed);
+    h.step();
+    press(&mut h, Key::ArrowDown);
+    h.step();
+    press(&mut h, Key::Enter);
+    wait(&mut h, "start", closed);
+    assert_eq!(wait_for_lines(&second, 3)[2], path("b.jpg"));
+
+    // With the mouse.
+    menu(&mut h, Key::E, Key::O);
+    wait(&mut h, "list", listed);
+    h.step();
+    h.get_by_label("first").click();
+    wait(&mut h, "start", closed);
+    assert_eq!(wait_for_lines(&first, 2)[1], path("b.jpg"));
+    wait(&mut h, "results", |a| a.opening.is_empty());
+    assert!(h.state().message.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_with_many_starts_asks_first() {
+    let f = Fixture::new("openwith-many");
+    let apps = openwith::AppsFixture::new("many");
+    let log = logging_app(&apps, "single", "%f");
+    for i in 0..10 {
+        write_jpeg(&f.dir().join(format!("x{i}.jpg")), 8, 8);
+    }
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.state_mut().open_env = apps.env();
+    menu(&mut h, Key::E, Key::A);
+    for button in ["Cancel", "Start anyway"] {
+        menu(&mut h, Key::E, Key::O);
+        press(&mut h, Key::Num1);
+        wait(&mut h, "question", |a| {
+            matches!(&a.dialog, Dialog::OpenWith { apps: Some(_), .. })
+        });
+        h.step();
+        assert!(!log.exists());
+        h.get_by_label(button).click();
+        wait(&mut h, "close", |a| matches!(a.dialog, Dialog::None));
+    }
+    assert_eq!(wait_for_lines(&log, 15).len(), 15);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_with_nothing_registered() {
+    let f = Fixture::new("openwith-none");
+    let apps = openwith::AppsFixture::new("none");
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.state_mut().open_env = apps.env();
+    menu(&mut h, Key::E, Key::O);
+    wait(&mut h, "list", |a| {
+        matches!(&a.dialog, Dialog::OpenWith { apps: Some(_), .. })
+    });
+    h.step();
+    h.get_by_label("No application found for these files");
+    press(&mut h, Key::Escape);
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn files_edited_elsewhere_are_reloaded() {
+    let f = Fixture::new("openwith-edit");
+    let apps = openwith::AppsFixture::new("edit");
+    logging_app(&apps, "editor", "%F");
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.state_mut().open_env = apps.env();
+    let key = key_for(&h.state().listing, 0);
+    assert_eq!(key, key_for_path(&f.dir().join("a.jpg")));
+    let width = move |a: &App| match a.full.peek(key) {
+        Some(FullEntry::Ready(f)) => f.orig[0],
+        _ => 0,
+    };
+    wait(&mut h, "image", |a| {
+        width(a) == 40 && a.thumbs.peek(key).is_some()
+    });
+    menu(&mut h, Key::E, Key::O);
+    press(&mut h, Key::Enter);
+    wait(&mut h, "start", |a| {
+        a.opening.is_empty() && !a.opened.is_empty()
+    });
+
+    let focus = |h: &mut Harness<'_, App>, on: bool| {
+        h.input_mut().focused = on;
+        h.event(egui::Event::WindowFocused(on));
+        h.step();
+    };
+    focus(&mut h, false);
+    write_jpeg(&f.dir().join("a.jpg"), 100, 20);
+    h.step();
+    assert_eq!(width(h.state()), 40);
+    focus(&mut h, true);
+    wait(&mut h, "reload", |a| {
+        width(a) == 100 && a.thumbs.peek(key).is_some_and(|t| t.size[1] < 30)
+    });
+    // Unchanged since: nothing to reload.
+    focus(&mut h, false);
+    focus(&mut h, true);
+    wait(&mut h, "check", |a| a.changed.is_none());
+    assert_eq!(width(h.state()), 100);
+}
