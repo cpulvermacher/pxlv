@@ -2197,7 +2197,7 @@ impl App {
                     grid_visible = out.visible;
                 });
         }
-        let mut wanted = Vec::new();
+        let mut wanted = None;
         egui::CentralPanel::no_frame().show(ui, |ui| {
             if self.fullscreen {
                 self.menus(ui, false);
@@ -2234,7 +2234,9 @@ impl App {
                 grid_visible = (lo, hi);
             }
             self.thumbs.request(&listing, &grid_order, grid_visible);
-            self.full.request(&listing, &wanted);
+            if let Some(req) = wanted {
+                self.full.request(&listing, req);
+            }
         }
         if self.scan.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));

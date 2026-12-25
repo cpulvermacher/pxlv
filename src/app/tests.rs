@@ -178,6 +178,84 @@ fn neighbours_are_preloaded() {
     });
 }
 
+/// The decoded image `name`, if it is loaded.
+fn loaded<'a>(a: &'a App, name: &str) -> Option<&'a crate::store::Full> {
+    let i = (0..a.listing.len()).find(|&i| a.listing.name(i) == name)?;
+    match a.full.peek(key_for(&a.listing, i)) {
+        Some(FullEntry::Ready(f)) => Some(f),
+        _ => None,
+    }
+}
+
+/// Width of the largest level loaded for image `name`.
+fn loaded_width(a: &App, name: &str) -> usize {
+    loaded(a, name).map_or(0, |f| f.levels[0].1[0])
+}
+
+fn time(h: &Harness<'_, App>) -> f64 {
+    h.ctx.input(|i| i.time)
+}
+
+#[test]
+fn large_images_load_at_the_size_shown() {
+    let f = Fixture::new("sized");
+    for n in ["a", "b", "c"] {
+        write_jpeg(&f.dir().join(format!("{n}.jpg")), 2000, 1500);
+    }
+    let mut h = f.harness(f.dir(), Settings::default());
+    wait(&mut h, "image", |a| loaded(a, "a.jpg").is_some());
+    let shown = loaded(h.state(), "a.jpg").unwrap();
+    let width = shown.levels[0].1[0];
+    assert!(width < 1200 && !shown.complete, "{width}");
+    assert_eq!(shown.orig, [2000, 1500]);
+
+    // Everything is loaded after a moment; the level on screen stays.
+    let t = time(&h);
+    wait(&mut h, "all levels", |a| {
+        loaded(a, "a.jpg").is_some_and(|f| f.complete)
+    });
+    assert!(time(&h) - t >= 0.4);
+    let widths: Vec<usize> = loaded(h.state(), "a.jpg")
+        .unwrap()
+        .levels
+        .iter()
+        .map(|(_, s)| s[0])
+        .collect();
+    assert!(widths.is_sorted_by(|a, b| a > b), "{widths:?}");
+    assert!(widths[0] == 2000 && widths.contains(&width), "{widths:?}");
+    // The neighbours are only loaded at the size needed.
+    wait(&mut h, "neighbours", |a| loaded(a, "c.jpg").is_some());
+    assert_eq!(loaded_width(h.state(), "b.jpg"), width);
+    assert!(!loaded(h.state(), "b.jpg").unwrap().complete);
+
+    // Zooming to 100 % needs the full resolution of the neighbours too.
+    h.state_mut().viewer.zoom_request = Some(ZoomReq::Actual);
+    wait(&mut h, "neighbours at 100 %", |a| {
+        loaded_width(a, "b.jpg") == 2000 && loaded_width(a, "c.jpg") == 2000
+    });
+}
+
+#[test]
+fn zooming_in_loads_full_resolution_at_once() {
+    let f = Fixture::new("zoomin");
+    for n in ["b", "c", "d", "e"] {
+        std::fs::remove_file(f.dir().join(format!("{n}.jpg"))).unwrap();
+    }
+    write_jpeg(&f.dir().join("a.jpg"), 2000, 1500);
+    let mut h = f.harness(f.dir(), Settings::default());
+    wait(&mut h, "image", |a| loaded(a, "a.jpg").is_some());
+    h.state_mut().viewer.zoom_request = Some(ZoomReq::Actual);
+    h.step();
+    assert!(!loaded(h.state(), "a.jpg").unwrap().complete);
+    // No frames until the decoder is done, so the 0.5 s don't pass.
+    let t = Instant::now();
+    while h.state().full.pending() > 0 && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.step();
+    assert!(loaded(h.state(), "a.jpg").unwrap().complete);
+}
+
 #[test]
 fn selection_keys() {
     let f = Fixture::new("marks");

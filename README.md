@@ -114,9 +114,11 @@ commands also have a direct key.
   scaling (1/2, 1/4 or 1/8), then Lanczos-resized with SIMD.
 - **Full images**: two loader threads decode the current image and preload
   its neighbours (next, previous and the one after next; in stream mode the
-  visible images, two below and one above). Images are uploaded as a mip
+  visible images, two below and one above) at the size they are shown at, for
+  JPEGs again with DCT scaling. After half a second on screen, or right away
+  when zooming in, the current image is loaded at full resolution as a mip
   pyramid built on the worker threads (egui-wgpu has no mipmaps), so
-  downscaled photos don't alias. GPU memory has a 1 GiB LRU budget. With
+  downscaled photos don't alias at any zoom. GPU memory has a 1 GiB LRU budget. With
   Preview on, the thumbnail is shown as a preview while the full image
   decodes.
 

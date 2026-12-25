@@ -8,14 +8,14 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use lru::LruCache;
 
-use crate::decode;
+use crate::decode::{self, Target};
 use crate::pool::{Job, Pool};
 use crate::scan::Listing;
 use crate::thumbs::{Flavor, ThumbCache, ThumbOutcome};
@@ -154,11 +154,16 @@ impl ThumbStore {
 
 // ---------------------------------------------------------------- full images
 
-/// A decoded image as a pyramid of textures (level 0 = full resolution).
+/// A decoded image as textures, largest first: only the size that was needed
+/// when it was requested, or the full resolution with a mip pyramid.
 /// egui-wgpu does not generate mipmaps, so we build our own levels to avoid
 /// aliasing when large photos are shown downscaled.
 pub struct Full {
     pub levels: Vec<(TextureHandle, [usize; 2])>,
+    /// Level 0 has the highest resolution available.
+    full_res: bool,
+    /// All levels are there: good for any zoom.
+    pub complete: bool,
     /// Animated GIF: one texture per frame with its duration (no pyramid).
     frames: Vec<(TextureHandle, f64)>,
     /// Sum of the frame durations (seconds).
@@ -185,17 +190,25 @@ impl Full {
         Some((tex, *d))
     }
 
-    /// Pick the smallest level that is at least `px_w` wide (physical px).
+    /// Pick the smallest level that is at least `px_w` wide (physical px, less
+    /// up to 1 px of rounding).
     pub fn level_for(&self, px_w: f32) -> &TextureHandle {
         let mut best = &self.levels[0].0;
         for (t, s) in &self.levels {
-            if s[0] as f32 >= px_w {
+            if s[0] as f32 + 1.0 > px_w {
                 best = t;
             } else {
                 break;
             }
         }
         best
+    }
+
+    /// Sharp enough for `target`, and not so large that it would alias.
+    fn suits(&self, target: Target) -> bool {
+        let need = target.size(self.orig[0], self.orig[1]).0 as usize;
+        let have = self.levels[0].1[0];
+        self.complete || ((have >= need || self.full_res) && have <= need * 2)
     }
 }
 
@@ -204,12 +217,32 @@ pub enum FullEntry {
     Failed(String),
 }
 
-/// A decoded image ready for upload: pyramid levels, original size, and
-/// animation frames with their durations (seconds).
-type Decoded = (Vec<ColorImage>, [u32; 2], Vec<(ColorImage, f64)>);
+/// A decoded image ready for upload.
+struct Decoded {
+    levels: Vec<ColorImage>,
+    full_res: bool,
+    complete: bool,
+    orig: [u32; 2],
+    /// Animation frames with their durations (seconds).
+    frames: Vec<(ColorImage, f64)>,
+}
 
 struct FullMsg {
+    key: u64,
     result: Result<Decoded, String>,
+}
+
+/// What the viewer needs from the `FullStore`.
+#[derive(Clone, PartialEq)]
+pub struct FullRequest {
+    /// Images to load, most important (the current one) first.
+    pub order: Vec<usize>,
+    /// Size they are shown at.
+    pub target: Target,
+    /// `target` is not changing at the moment (zooming, resizing).
+    pub steady: bool,
+    /// Load everything for the current image, not only `target`.
+    pub complete: bool,
 }
 
 pub struct FullStore {
@@ -218,8 +251,13 @@ pub struct FullStore {
     bytes: usize,
     budget: usize,
     max_tex: u32,
-    sig: Vec<u64>,
+    /// Last request, to skip unchanged ones; `None` after an image arrived.
+    last: Option<(u64, FullRequest)>,
+    wanted: usize,
 }
+
+/// Long side of the smallest pyramid level.
+const MIN_LEVEL: u32 = 1024;
 
 fn build_pyramid(img: decode::Rgba) -> Vec<ColorImage> {
     let mut levels = Vec::new();
@@ -230,7 +268,7 @@ fn build_pyramid(img: decode::Rgba) -> Vec<ColorImage> {
             [w as usize, h as usize],
             cur.as_raw(),
         ));
-        if w.max(h) <= 1024 {
+        if w.max(h) <= MIN_LEVEL {
             break;
         }
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
@@ -243,6 +281,33 @@ fn build_pyramid(img: decode::Rgba) -> Vec<ColorImage> {
     levels
 }
 
+fn load(path: &Path, max_tex: u32, target: Target) -> Result<Decoded, String> {
+    let data = decode::read_file(path)?;
+    let target = if decode::is_gif(&data) {
+        Target::Full
+    } else {
+        target
+    };
+    let d = decode::decode_view(&data, max_tex, target)?;
+    let small = d.image.width.max(d.image.height) <= MIN_LEVEL;
+    let complete = target == Target::Full || (d.full_res && small);
+    Ok(Decoded {
+        full_res: d.full_res,
+        complete,
+        orig: [d.orig_width, d.orig_height],
+        frames: d
+            .frames
+            .into_iter()
+            .map(|(f, dur)| (to_color_image(f), dur.as_secs_f64()))
+            .collect(),
+        levels: if complete {
+            build_pyramid(d.image)
+        } else {
+            vec![to_color_image(d.image)]
+        },
+    })
+}
+
 impl FullStore {
     pub fn new(ctx: &egui::Context, max_tex: u32) -> Self {
         let c = ctx.clone();
@@ -252,46 +317,16 @@ impl FullStore {
             bytes: 0,
             budget: 1024 << 20,
             max_tex,
-            sig: vec![],
+            last: None,
+            wanted: 0,
         }
     }
 
     /// Upload at most one decoded image per frame (they can be large).
     pub fn poll(&mut self, ctx: &egui::Context) {
-        if let Ok((key, msg)) = self.pool.rx.try_recv() {
-            let entry = match msg.result {
-                Ok((imgs, orig, anim)) => {
-                    let mut bytes = 0;
-                    let levels = imgs
-                        .into_iter()
-                        .map(|img| {
-                            let size = img.size;
-                            bytes += size[0] * size[1] * 4;
-                            (ctx.load_texture("image", img, TextureOptions::LINEAR), size)
-                        })
-                        .collect();
-                    let cycle = anim.iter().map(|(_, d)| d).sum();
-                    let frames = anim
-                        .into_iter()
-                        .map(|(img, d)| {
-                            bytes += img.size[0] * img.size[1] * 4;
-                            (ctx.load_texture("frame", img, TextureOptions::LINEAR), d)
-                        })
-                        .collect();
-                    self.bytes += bytes;
-                    FullEntry::Ready(Full {
-                        levels,
-                        frames,
-                        cycle,
-                        orig,
-                        bytes,
-                    })
-                }
-                Err(e) => FullEntry::Failed(e),
-            };
-            if let Some((_, FullEntry::Ready(f))) = self.entries.push(key, entry) {
-                self.bytes -= f.bytes;
-            }
+        if let Ok((_, FullMsg { key, result })) = self.pool.rx.try_recv() {
+            self.last = None;
+            self.insert(ctx, key, result);
             self.evict();
             if !self.pool.rx.is_empty() {
                 ctx.request_repaint();
@@ -299,9 +334,66 @@ impl FullStore {
         }
     }
 
+    fn insert(&mut self, ctx: &egui::Context, key: u64, result: Result<Decoded, String>) {
+        let old = match self.entries.peek(&key) {
+            Some(FullEntry::Ready(f)) => Some(f),
+            _ => None,
+        };
+        let entry = match result {
+            Ok(d) => {
+                if !d.complete && old.is_some_and(|f| f.complete) {
+                    return; // a smaller size that was still in progress
+                }
+                let mut levels: Vec<_> = d
+                    .levels
+                    .into_iter()
+                    .map(|img| {
+                        let size = img.size;
+                        (ctx.load_texture("image", img, TextureOptions::LINEAR), size)
+                    })
+                    .collect();
+                // Keep the level on screen, so the picture doesn't change.
+                if d.complete
+                    && let Some(old) = old
+                {
+                    for (tex, size) in &old.levels {
+                        if levels.iter().all(|(_, s)| s[0] != size[0]) {
+                            levels.push((tex.clone(), *size));
+                        }
+                    }
+                    levels.sort_by_key(|(_, s)| std::cmp::Reverse(s[0]));
+                }
+                let mut bytes: usize = levels.iter().map(|(_, s)| s[0] * s[1] * 4).sum();
+                let cycle = d.frames.iter().map(|(_, d)| d).sum();
+                let frames = d
+                    .frames
+                    .into_iter()
+                    .map(|(img, d)| {
+                        bytes += img.size[0] * img.size[1] * 4;
+                        (ctx.load_texture("frame", img, TextureOptions::LINEAR), d)
+                    })
+                    .collect();
+                self.bytes += bytes;
+                FullEntry::Ready(Full {
+                    levels,
+                    full_res: d.full_res,
+                    complete: d.complete,
+                    frames,
+                    cycle,
+                    orig: d.orig,
+                    bytes,
+                })
+            }
+            Err(e) => FullEntry::Failed(e),
+        };
+        if let Some((_, FullEntry::Ready(f))) = self.entries.push(key, entry) {
+            self.bytes -= f.bytes;
+        }
+    }
+
     fn evict(&mut self) {
         // Never evict the most recently wanted images.
-        while self.bytes > self.budget && self.entries.len() > self.sig.len().max(1) {
+        while self.bytes > self.budget && self.entries.len() > self.wanted.max(1) {
             match self.entries.pop_lru() {
                 Some((_, FullEntry::Ready(f))) => self.bytes -= f.bytes,
                 Some(_) => {}
@@ -317,47 +409,69 @@ impl FullStore {
         self.entries.peek(&key)
     }
 
-    /// Request full images (most important first).
-    pub fn request(&mut self, listing: &Listing, order: &[usize]) {
-        let keys: Vec<u64> = order.iter().map(|&i| key_for(listing, i)).collect();
-        if keys == self.sig {
+    #[cfg(test)]
+    pub fn pending(&self) -> usize {
+        self.pool.pending()
+    }
+
+    /// Load the requested images at the size they are shown at. The current
+    /// one is loaded completely if `req.complete`, or if it was loaded for a
+    /// size that no longer suits (zoomed in).
+    pub fn request(&mut self, listing: &Listing, req: FullRequest) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(id, r)| *id == listing.id && *r == req)
+        {
             return;
         }
+        let keys: Vec<u64> = req.order.iter().map(|&i| key_for(listing, i)).collect();
         // Touch wanted entries in reverse so the first is most recently used.
         for k in keys.iter().rev() {
             self.entries.promote(k);
         }
-        let max_tex = self.max_tex;
-        let jobs: Vec<(u64, Job<FullMsg>)> = order
-            .iter()
-            .zip(&keys)
-            .filter(|(_, k)| !self.entries.contains(k))
-            .map(|(&i, &k)| {
-                let path = listing.path(i);
-                let job: Job<FullMsg> = Box::new(move || {
-                    let result = decode::read_file(&path)
-                        .and_then(|d| decode::decode_full(&d, max_tex))
-                        .map(|d| {
-                            let orig = [d.orig_width, d.orig_height];
-                            let frames = d
-                                .frames
-                                .into_iter()
-                                .map(|(f, dur)| {
-                                    let img = ColorImage::from_rgba_unmultiplied(
-                                        [f.width as usize, f.height as usize],
-                                        &f.pixels,
-                                    );
-                                    (img, dur.as_secs_f64())
-                                })
-                                .collect();
-                            (build_pyramid(d.image), orig, frames)
-                        });
-                    FullMsg { result }
-                });
-                (k, job)
-            })
-            .collect();
-        self.sig = keys;
+        let mut jobs = Vec::with_capacity(keys.len());
+        let mut complete_later = None;
+        for (n, (&i, &key)) in req.order.iter().zip(&keys).enumerate() {
+            let current = n == 0;
+            match self.entries.peek(&key) {
+                None if current || req.steady => jobs.push(self.job(listing, i, key, req.target)),
+                Some(FullEntry::Ready(f)) if !f.suits(req.target) => {
+                    if current {
+                        jobs.push(self.job(listing, i, key, Target::Full));
+                    } else if req.steady {
+                        jobs.push(self.job(listing, i, key, req.target));
+                    }
+                }
+                Some(FullEntry::Ready(f)) if current && req.complete && !f.complete => {
+                    complete_later = Some(self.job(listing, i, key, Target::Full));
+                }
+                _ => {}
+            }
+        }
+        // After the neighbours, which may be needed any moment.
+        jobs.extend(complete_later);
+        self.wanted = keys.len();
+        self.last = Some((listing.id, req));
         self.pool.set_jobs(jobs);
+    }
+
+    /// Pool jobs are keyed by image and target: an image can be needed at
+    /// another size while it is still being decoded.
+    fn job(&self, listing: &Listing, i: usize, key: u64, target: Target) -> (u64, Job<FullMsg>) {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        match target {
+            Target::Full => 0u8.hash(&mut h),
+            Target::Fit(w, hh) => (1u8, w.to_bits(), hh.to_bits()).hash(&mut h),
+            Target::Scale(z) => (2u8, z.to_bits()).hash(&mut h),
+        }
+        let path = listing.path(i);
+        let max_tex = self.max_tex;
+        let job: Job<FullMsg> = Box::new(move || FullMsg {
+            key,
+            result: load(&path, max_tex, target),
+        });
+        (h.finish(), job)
     }
 }

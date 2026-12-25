@@ -3,8 +3,9 @@
 
 use egui::{Align2, Color32, Event, FontId, Rect, Sense, Ui, Vec2, pos2, vec2};
 
+use crate::decode::Target;
 use crate::scan::Listing;
-use crate::store::{FullEntry, FullStore, ThumbStore, key_for};
+use crate::store::{FullEntry, FullRequest, FullStore, ThumbStore, key_for};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -49,6 +50,10 @@ pub struct ViewerState {
     /// Stream: anchor index and its height when last laid out, to keep the
     /// position when item heights change (fit-width toggle, resize).
     anchor_h: Option<(usize, f32)>,
+    /// Size images are needed at, and since when (seconds).
+    target: Option<(Target, f64)>,
+    /// Current image (key) if it is decoded, and since when it is shown.
+    shown: Option<(u64, f64)>,
 }
 
 /// How images are scaled when not zoomed manually.
@@ -91,11 +96,16 @@ pub struct ViewerOut {
     /// Viewer moved the current image (wheel or click / right click in single
     /// mode, scroll in stream).
     pub select: Option<usize>,
-    /// Full images to load, most important first.
-    pub wanted: Vec<usize>,
+    /// Full images to load.
+    pub wanted: Option<FullRequest>,
 }
 
 const GAP: f32 = 6.0;
+/// Once an image was shown this long (seconds), load it completely (full
+/// resolution and all zoom levels).
+const COMPLETE_AFTER: f64 = 0.5;
+/// Zooming or resizing is over after this long (seconds) without a change.
+const STEADY_AFTER: f64 = 0.2;
 /// Stream: points scrolled per mouse-wheel notch (egui's default is 40).
 const STREAM_NOTCH: f32 = 120.0;
 
@@ -119,6 +129,8 @@ impl Default for ViewerState {
             wheel_acc: 0.0,
             last_selected: None,
             anchor_h: None,
+            target: None,
+            shown: None,
             align: Some(Edge::Top),
         }
     }
@@ -243,7 +255,7 @@ impl ViewerState {
         painter.rect_filled(rect, 0.0, Color32::from_gray(18));
         let mut out = ViewerOut {
             select: None,
-            wanted: vec![],
+            wanted: None,
         };
         let Some(sel) = selected.filter(|&s| s < listing.len()) else {
             painter.text(
@@ -263,14 +275,15 @@ impl ViewerState {
         }
         let ppp = ui.ctx().pixels_per_point();
         let hovered = ui.rect_contains_pointer(rect);
-        match self.mode {
+        let order = match self.mode {
             Mode::Single => self.single(
                 ui, &resp, rect, listing, sel, full, thumbs, ppp, hovered, &mut out,
             ),
             Mode::Stream => {
                 self.stream(ui, rect, listing, sel, full, thumbs, ppp, hovered, &mut out)
             }
-        }
+        };
+        out.wanted = Some(self.full_request(ui, order, listing, full, rect.size() * ppp, ppp));
         // Single mode: a click (not a drag) advances to the next image, a
         // right click goes back.
         if self.mode == Mode::Single && out.select.is_none() && !self.ignore_clicks {
@@ -288,6 +301,62 @@ impl ViewerState {
         out
     }
 
+    /// Request the images in `order` (current first) for a view of `view`
+    /// physical pixels.
+    fn full_request(
+        &mut self,
+        ui: &Ui,
+        order: Vec<usize>,
+        listing: &Listing,
+        full: &FullStore,
+        view: Vec2,
+        ppp: f32,
+    ) -> FullRequest {
+        let target = match (self.mode, self.zoom) {
+            (Mode::Single, Some(z)) => Target::Scale(z),
+            _ if self.fit_width => Target::Fit(view.x, f32::INFINITY),
+            (Mode::Single, None) => Target::Fit(view.x, view.y),
+            (Mode::Stream, _) => Target::Fit(view.x, view.y - GAP * ppp),
+        };
+        let now = ui.input(|i| i.time);
+        // Whether `delay` has passed; makes sure there is a frame when it has.
+        let passed = |since: f64, delay: f64| {
+            let left = since + delay - now;
+            if left > 0.0 {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(left));
+            }
+            left <= 0.0
+        };
+        let since = match self.target {
+            Some((t, since)) if t == target => since,
+            _ => now,
+        };
+        self.target = Some((target, since));
+        let steady = passed(since, STEADY_AFTER);
+
+        let key = order.first().map(|&i| key_for(listing, i));
+        let current = key.and_then(|k| match full.peek(k) {
+            Some(FullEntry::Ready(f)) => Some((k, f.complete)),
+            _ => None,
+        });
+        self.shown = current.map(|(k, _)| match self.shown {
+            Some((shown, since)) if shown == k => (k, since),
+            _ => (k, now),
+        });
+        let complete = match (current, self.shown) {
+            (Some((_, false)), Some((_, since))) => passed(since, COMPLETE_AFTER),
+            _ => false,
+        };
+        FullRequest {
+            order,
+            target,
+            steady,
+            complete,
+        }
+    }
+
+    /// Returns the images to load, most important first.
     #[allow(clippy::too_many_arguments)]
     fn single(
         &mut self,
@@ -301,9 +370,9 @@ impl ViewerState {
         ppp: f32,
         hovered: bool,
         out: &mut ViewerOut,
-    ) {
+    ) -> Vec<usize> {
         let n = listing.len();
-        out.wanted = [
+        let wanted = [
             Some(sel),
             sel.checked_add(1).filter(|&i| i < n),
             sel.checked_sub(1),
@@ -359,7 +428,7 @@ impl ViewerState {
             } else if self.preview || !self.draw_held(ui, view, full, ppp) {
                 painter_msg(ui, view, "Loading…");
             }
-            return;
+            return wanted;
         };
         // Scale: physical px per image px.
         let fit = if self.fit_width {
@@ -462,6 +531,7 @@ impl ViewerState {
         if let Some(FullEntry::Ready(_)) = full.peek(key) {
             self.held = Some(key);
         }
+        wanted
     }
 
     /// Single mode, no preview: draw the previously shown image (fitted)
@@ -506,6 +576,7 @@ impl ViewerState {
         }
     }
 
+    /// Returns the images to load, most important first.
     #[allow(clippy::too_many_arguments)]
     fn stream(
         &mut self,
@@ -518,7 +589,7 @@ impl ViewerState {
         ppp: f32,
         hovered: bool,
         out: &mut ViewerOut,
-    ) {
+    ) -> Vec<usize> {
         let n = listing.len();
         if self.anchor >= n {
             self.anchor = sel.min(n - 1);
@@ -634,14 +705,14 @@ impl ViewerState {
         if cur != sel {
             out.select = Some(cur);
         }
-        out.wanted = items.iter().map(|&(i, _)| i).collect();
-        out.wanted
-            .sort_by_key(|&i| (i as i64 - cur as i64).unsigned_abs());
-        out.wanted.extend((last..n).take(2));
+        let mut wanted: Vec<usize> = items.iter().map(|&(i, _)| i).collect();
+        wanted.sort_by_key(|&i| (i as i64 - cur as i64).unsigned_abs());
+        wanted.extend((last..n).take(2));
         // ...and the one above the view, for scrolling back.
         if let Some(first) = items.iter().map(|&(i, _)| i).min().filter(|&i| i > 0) {
-            out.wanted.push(first - 1);
+            wanted.push(first - 1);
         }
+        wanted
     }
 }
 
