@@ -49,9 +49,9 @@ enum Dialog {
         apps: Option<Vec<Application>>,
         rx: Receiver<Vec<Application>>,
         chosen: Option<usize>,
-        /// Number of processes, to confirm before starting that many.
-        ask: Option<usize>,
     },
+    /// More files selected than "Open with…" takes.
+    OpenWithTooMany,
     Help,
     Settings,
     Rename {
@@ -165,7 +165,7 @@ pub struct App {
     open_env: openwith::Env,
     opening: Vec<Receiver<Opened>>,
     /// Files opened in other applications, to notice when they change.
-    opened: Arc<Stamps>,
+    opened: Stamps,
     changed: Option<Receiver<Stamps>>,
     had_focus: bool,
     recent_targets: Vec<PathBuf>,
@@ -223,8 +223,6 @@ impl Default for Settings {
 const SETTINGS_KEY: &str = "settings";
 /// How many recent directories the path bar dropdown remembers.
 const RECENT_DIRS: usize = 15;
-/// "Open with…" asks before starting more processes than this.
-const MAX_STARTS: usize = 10;
 
 impl App {
     fn settings(&self) -> Settings {
@@ -325,7 +323,7 @@ impl App {
             dialog: Dialog::None,
             open_env: openwith::Env::current(),
             opening: vec![],
-            opened: Arc::default(),
+            opened: Stamps::new(),
             changed: None,
             had_focus: true,
             // Drop move targets that no longer exist (a few stats, once).
@@ -720,6 +718,10 @@ impl App {
     }
 
     fn open_with_dialog(&mut self) {
+        if self.marks.len() > openwith::MAX_FILES {
+            self.dialog = Dialog::OpenWithTooMany;
+            return;
+        }
         let files: Vec<PathBuf> = self.targets().into_iter().map(|(_, p)| p).collect();
         if files.is_empty() {
             return;
@@ -733,7 +735,6 @@ impl App {
                 ctx.request_repaint()
             }),
             chosen: None,
-            ask: None,
         };
     }
 
@@ -753,13 +754,9 @@ impl App {
             Err(e) => e.is_empty(),
         });
         for o in done {
-            let opened = Arc::make_mut(&mut self.opened);
-            if opened.len() + o.stamps.len() > openwith::MAX_WATCHED {
-                opened.clear();
-            }
             // Keep older stamps: such a change hasn't been noticed yet.
             for (path, stamp) in o.stamps {
-                opened.entry(path).or_insert(stamp);
+                self.opened.entry(path).or_insert(stamp);
             }
             if let Err(e) = o.result {
                 self.message = Some(Message {
@@ -801,7 +798,7 @@ impl App {
                 self.tree.forget_thumb(dir);
             }
         }
-        Arc::make_mut(&mut self.opened).extend(changed);
+        self.opened.extend(changed);
         self.date_cache = None;
         if self.sort.key == SortKey::Date {
             self.rescan();
@@ -1130,14 +1127,12 @@ impl App {
                 mut apps,
                 rx,
                 mut chosen,
-                mut ask,
             } => {
                 let searching = apps.is_none();
                 if searching {
                     apps = rx.try_recv().ok();
                 }
                 let n = files.len();
-                let mut confirmed = false;
                 let mut close = false;
                 let modal =
                     egui::Modal::new(egui::Id::unique("open_with_dialog")).show(ctx, |ui| {
@@ -1145,7 +1140,7 @@ impl App {
                         let what = if n == 1 {
                             files[0].file_name().unwrap_or_default().to_string_lossy()
                         } else {
-                            format!("{} files", fmt_n(n)).into()
+                            format!("{n} files").into()
                         };
                         ui.add(
                             egui::Label::new(
@@ -1154,19 +1149,6 @@ impl App {
                             .truncate(),
                         );
                         ui.add_space(6.0);
-                        if let (Some(i), Some(starts), Some(apps)) = (chosen, ask, &apps) {
-                            ui.label(format!(
-                                "{} would be started {} times for these files.",
-                                apps[i].name,
-                                fmt_n(starts)
-                            ));
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                confirmed = ui.button("Start anyway").clicked();
-                                close = ui.button("Cancel").clicked();
-                            });
-                            return;
-                        }
                         // Keys count even before the applications are listed.
                         const DIGITS: [Key; 9] = [
                             Key::Num1,
@@ -1226,13 +1208,9 @@ impl App {
                 if let (Some(i), Some(list)) = (chosen, &mut apps) {
                     if i >= list.len() {
                         chosen = None;
-                    } else if ask.is_none() || confirmed {
-                        let starts = list[i].launcher.starts(&files);
-                        if confirmed || starts <= MAX_STARTS {
-                            self.open_with(list.swap_remove(i), files);
-                            return;
-                        }
-                        ask = Some(starts);
+                    } else {
+                        self.open_with(list.swap_remove(i), files);
+                        return;
                     }
                 }
                 self.dialog = Dialog::OpenWith {
@@ -1240,8 +1218,26 @@ impl App {
                     apps,
                     rx,
                     chosen,
-                    ask,
                 };
+            }
+            Dialog::OpenWithTooMany => {
+                let mut close = false;
+                let modal =
+                    egui::Modal::new(egui::Id::unique("open_with_many_dialog")).show(ctx, |ui| {
+                        ui.set_width(420.0);
+                        ui.heading("Too many files selected");
+                        ui.add_space(6.0);
+                        ui.label(format!(
+                            "Open with… takes at most {} files; {} are selected.",
+                            openwith::MAX_FILES,
+                            fmt_n(self.marks.len())
+                        ));
+                        ui.add_space(8.0);
+                        close = ui.button("Close").clicked();
+                    });
+                if !close && !modal.should_close() {
+                    self.dialog = Dialog::OpenWithTooMany;
+                }
             }
             Dialog::Help => {
                 let mut close = false;

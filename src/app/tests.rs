@@ -1011,28 +1011,29 @@ fn open_with() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn open_with_many_starts_asks_first() {
+fn open_with_limits_the_number_of_files() {
     let f = Fixture::new("openwith-many");
     let apps = openwith::AppsFixture::new("many");
     let log = logging_app(&apps, "single", "%f");
-    for i in 0..10 {
-        write_jpeg(&f.dir().join(format!("x{i}.jpg")), 8, 8);
+    for i in 0..16 {
+        write_jpeg(&f.dir().join(format!("x{i:02}.jpg")), 8, 8);
     }
     let mut h = f.harness(f.dir(), Settings::default());
     h.state_mut().open_env = apps.env();
     menu(&mut h, Key::E, Key::A);
-    for button in ["Cancel", "Start anyway"] {
-        menu(&mut h, Key::E, Key::O);
-        press(&mut h, Key::Num1);
-        wait(&mut h, "question", |a| {
-            matches!(&a.dialog, Dialog::OpenWith { apps: Some(_), .. })
-        });
-        h.step();
-        assert!(!log.exists());
-        h.get_by_label(button).click();
-        wait(&mut h, "close", |a| matches!(a.dialog, Dialog::None));
-    }
-    assert_eq!(wait_for_lines(&log, 15).len(), 15);
+    menu(&mut h, Key::E, Key::O);
+    h.step();
+    h.get_by_label("Open with… takes at most 20 files; 21 are selected.");
+    press(&mut h, Key::Num1);
+    press(&mut h, Key::Escape);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().opening.is_empty() && !log.exists());
+
+    h.state_mut().marks.toggle(0);
+    menu(&mut h, Key::E, Key::O);
+    press(&mut h, Key::Enter);
+    wait(&mut h, "start", |a| matches!(a.dialog, Dialog::None));
+    assert_eq!(wait_for_lines(&log, 20).len(), 20);
 }
 
 #[cfg(target_os = "linux")]
