@@ -76,7 +76,8 @@ jobs:
 
   check-macos:
     name: clippy, test (macOS)
-    if: github.event_name != 'schedule'
+    # Not on main: macOS runners are scarce, and pull requests already ran it.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
     runs-on: macos-15
     env:
       RUSTUP_TOOLCHAIN: stable
