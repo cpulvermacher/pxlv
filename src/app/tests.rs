@@ -758,6 +758,28 @@ fn edit_path_and_recent_folders() {
 }
 
 #[test]
+fn path_field_copy_and_paste() {
+    let f = Fixture::new("path-clipboard");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press_mod(&mut h, Modifiers::COMMAND, Key::L);
+    h.step();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = f.dir().display().to_string();
+    assert!(
+        h.output()
+            .platform_output
+            .commands
+            .contains(&egui::OutputCommand::CopyText(copied))
+    );
+    let sub = f.dir().join("sub");
+    h.event(egui::Event::Paste(sub.display().to_string()));
+    h.step();
+    press(&mut h, Key::Enter);
+    wait(&mut h, "sub", |a| a.dir == sub && a.scan.is_none());
+}
+
+#[test]
 fn click_outside_closes_menu_only() {
     let f = Fixture::new("menu-click");
     let mut h = f.harness(f.dir(), Settings::default());

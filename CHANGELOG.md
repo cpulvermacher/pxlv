@@ -1,5 +1,8 @@
 # Change Log
 
+## [Unreleased]
+- Copy, cut and paste in text fields, e.g. the path field (Ctrl+L)
+
 ## [0.16.1]
 - File operations moved from Files to a new Edit menu (`E`), e.g. `E` `M` to move files
 - File menu (`F`) with settings, shortcuts, rescan and quit; replaces the ⚙ and ? buttons
