@@ -43,11 +43,17 @@ fn path(url: &NSURL) -> PathBuf {
 }
 
 impl Launcher {
-    pub fn starts(&self, files: usize) -> usize {
-        files.min(1)
+    pub fn starts(&self, files: &[PathBuf]) -> usize {
+        files.len().min(1)
     }
 
-    pub fn open(&self, files: &[PathBuf]) -> Result<(), String> {
+    /// Also returns how many of the files were passed on.
+    pub fn open(&self, files: &[PathBuf]) -> (usize, Result<(), String>) {
+        let result = self.open_all(files);
+        (if result.is_ok() { files.len() } else { 0 }, result)
+    }
+
+    fn open_all(&self, files: &[PathBuf]) -> Result<(), String> {
         let app = url(&self.0).ok_or("invalid path")?;
         let urls: Vec<_> = files.iter().filter_map(|p| url(p)).collect();
         let (tx, rx) = crossbeam_channel::bounded(1);

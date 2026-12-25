@@ -146,6 +146,10 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// Bytes of file arguments per process. Linux allows 2 MiB by default,
+/// including the environment.
+const MAX_ARGS: usize = 1 << 20;
+
 /// What the files are passed as (`%f`, `%F`, `%u`, `%U`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileArg {
@@ -263,13 +267,32 @@ fn parse_exec(exec: &str, name: &str, icon: Option<&str>, file: &Path) -> Option
 }
 
 impl Launcher {
-    /// How many processes `open` starts for `files` files.
-    pub fn starts(&self, files: usize) -> usize {
-        if self.args.iter().any(|a| a.file.is_some_and(|f| f.many)) {
-            files.min(1)
-        } else {
-            files
+    /// The files for each process.
+    fn batches<'a>(&self, files: &'a [PathBuf]) -> Vec<&'a [PathBuf]> {
+        if !self.args.iter().any(|a| a.file.is_some_and(|f| f.many)) {
+            return files.chunks(1).collect();
         }
+        let mut out = vec![];
+        let (mut start, mut bytes) = (0, 0);
+        for (i, p) in files.iter().enumerate() {
+            // URIs take up to three bytes per byte, plus "file://"; the
+            // terminator and the pointer in argv count too.
+            let len = p.as_os_str().len() * 3 + 16;
+            if bytes + len > MAX_ARGS && i > start {
+                out.push(&files[start..i]);
+                (start, bytes) = (i, 0);
+            }
+            bytes += len;
+        }
+        if start < files.len() {
+            out.push(&files[start..]);
+        }
+        out
+    }
+
+    /// How many processes `open` starts.
+    pub fn starts(&self, files: &[PathBuf]) -> usize {
+        self.batches(files).len()
     }
 
     fn argv(&self, files: &[PathBuf]) -> Vec<OsString> {
@@ -293,9 +316,10 @@ impl Launcher {
         out
     }
 
-    pub fn open(&self, files: &[PathBuf]) -> Result<(), String> {
-        let per_start = files.len().div_ceil(self.starts(files.len()).max(1)).max(1);
-        for files in files.chunks(per_start) {
+    /// Also returns how many of the files were passed on.
+    pub fn open(&self, files: &[PathBuf]) -> (usize, Result<(), String>) {
+        let mut opened = 0;
+        for files in self.batches(files) {
             let argv = self.argv(files);
             let mut cmd = Command::new(&argv[0]);
             cmd.args(&argv[1..])
@@ -310,14 +334,18 @@ impl Launcher {
             if let Some(d) = &self.dir {
                 cmd.current_dir(d);
             }
-            let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return (opened, Err(e.to_string())),
+            };
+            opened += files.len();
             // Reap it when it exits.
             let _ = std::thread::Builder::new()
                 .name("child".into())
                 .stack_size(64 << 10)
                 .spawn(move || child.wait());
         }
-        Ok(())
+        (opened, Ok(()))
     }
 }
 
@@ -612,9 +640,20 @@ pub mod tests {
 
     #[test]
     fn number_of_starts() {
-        assert_eq!(launcher("x %F").starts(20), 1);
-        assert_eq!(launcher("x %u").starts(20), 20);
-        assert_eq!(launcher("x").starts(3), 3); // like %f
+        let files: Vec<PathBuf> = (0..100_000)
+            .map(|i| format!("/some/folder/with/pictures/{i:06}.jpg").into())
+            .collect();
+        assert_eq!(launcher("x %F").starts(&files[..20]), 1);
+        assert_eq!(launcher("x %u").starts(&files[..20]), 20);
+        assert_eq!(launcher("x").starts(&files[..3]), 3); // like %f
+        // More than fit on one command line.
+        for exec in ["true %F", "true %U"] {
+            let l = launcher(exec);
+            let batches = l.batches(&files);
+            assert!(batches.len() > 1 && batches.len() < 20);
+            assert_eq!(batches.concat(), files);
+            assert_eq!(l.open(&files), (files.len(), Ok(())));
+        }
     }
 
     #[test]
