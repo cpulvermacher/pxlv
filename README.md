@@ -41,7 +41,7 @@ commands also have a direct key.
 | `F` `R` | `F5` | rescan |
 | `F` `Q` | `Ctrl+Q` | quit |
 | `E` `U` | `Ctrl+Z` | undo the last move, copy (copies go to the trash), trash or rename |
-| `E` `O` | | open with another application (`1`–`9` or Enter to pick; changed files are reloaded when you return) |
+| `E` `O` | | open up to 20 files with another application (`1`–`9` or Enter to pick; changed files are reloaded when you return) |
 | `E` `M` | | move to folder… (creates the folder if it's missing) |
 | `E` `C` | | copy to folder… (same dialog; never overwrites, keeps timestamps) |
 | `E` `R` | | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |

@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Receiver;
@@ -23,6 +22,9 @@ use macos as platform;
 #[cfg(all(test, target_os = "linux"))]
 pub use linux::tests::Apps as AppsFixture;
 pub use platform::{Env, Launcher};
+
+/// Most files opened at once.
+pub const MAX_FILES: usize = 20;
 
 #[derive(Clone, Debug)]
 pub struct Application {
@@ -83,15 +85,12 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some((m.mtime() * 1_000_000_000 + m.mtime_nsec(), m.size()))
 }
 
-/// Files remembered to notice changes.
-pub const MAX_WATCHED: usize = 10_000;
-
 pub type Stamps = HashMap<PathBuf, Stamp>;
 
 pub struct Opened {
     pub app: String,
     pub result: Result<(), String>,
-    /// The files it was started with, as they were before.
+    /// The files as they were before the application started.
     pub stamps: Stamps,
 }
 
@@ -100,19 +99,13 @@ pub fn open(
     files: Vec<PathBuf>,
     notify: impl FnOnce() + Send + 'static,
 ) -> Receiver<Opened> {
-    let run = move || {
-        let watched = &files[..files.len().min(MAX_WATCHED)];
-        let stamps: Vec<_> = watched.iter().map(|p| (p, stamp(p))).collect();
-        let (opened, result) = app.launcher.open(&files);
-        Opened {
-            stamps: stamps
-                .into_iter()
-                .take(opened)
-                .filter_map(|(p, s)| Some((p.clone(), s?)))
-                .collect(),
-            result,
-            app: app.name,
-        }
+    let run = move || Opened {
+        stamps: files
+            .iter()
+            .filter_map(|p| Some((p.clone(), stamp(p)?)))
+            .collect(),
+        result: app.launcher.open(&files),
+        app: app.name,
     };
     in_background(run, notify)
 }
@@ -129,7 +122,7 @@ fn settled(stamp: Stamp) -> bool {
 /// they are completely written. `changed` is called for each before that, on
 /// the background thread. Stops when the receiver is dropped.
 pub fn find_changed(
-    stamps: Arc<Stamps>,
+    stamps: Stamps,
     changed: impl Fn(&Path) + Send + 'static,
     notify: impl Fn() + Send + 'static,
 ) -> Receiver<Stamps> {
@@ -199,7 +192,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pxlv-changed-{}", std::process::id()));
         std::fs::write(&path, b"old").unwrap();
         let old = Stamps::from([(path.clone(), stamp(&path).unwrap())]);
-        let check = |s: &Stamps| find_changed(Arc::new(s.clone()), |_| {}, || {});
+        let check = |s: &Stamps| find_changed(s.clone(), |_| {}, || {});
         assert!(check(&old).recv().is_err());
 
         let mut size = 3;
