@@ -115,9 +115,9 @@ commands also have a direct key.
 - **Full images**: two loader threads decode the current image and preload
   its neighbours (next, previous and the one after next; in stream mode the
   visible images, two below and one above) at the size they are shown at.
-  Full resolution follows after a moment or when zooming in. GPU memory has a 1 GiB LRU budget. With
-  Preview on, the thumbnail is shown as a preview while the full image
-  decodes.
+  Full resolution follows after a moment or when zooming in. GPU memory has a
+  1 GiB LRU budget. With Preview on, the thumbnail is shown as a preview while
+  the full image decodes.
 
 
 Debug: `PXLV_DEBUG=1` shows UI frame times and the scan time in the status bar.
