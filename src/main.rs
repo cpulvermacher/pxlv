@@ -1,4 +1,5 @@
 mod app;
+mod avif;
 mod commands;
 mod decode;
 mod fileops;

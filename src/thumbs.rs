@@ -239,9 +239,7 @@ impl ThumbCache {
         let d = match &self.dirs {
             Some(d) if !path.starts_with(&d.base) => d,
             _ => {
-                return match decode::read_file(path)
-                    .and_then(|data| decode::decode_thumbnail(&data, flavor.size()))
-                {
+                return match decode::file_thumbnail(path, flavor.size()) {
                     Ok(t) => ThumbOutcome::Ok(t),
                     Err(_) => ThumbOutcome::Failed,
                 };
@@ -268,8 +266,7 @@ impl ThumbCache {
         }
         // 3. Generate.
         let meta = fs::metadata(path).ok();
-        let result =
-            decode::read_file(path).and_then(|d| decode::decode_thumbnail(&d, flavor.size()));
+        let result = decode::file_thumbnail(path, flavor.size());
         let (mtime, size) = meta.map(|m| (m.mtime(), m.size())).unwrap_or((0, 0));
         match result {
             Ok(t) => {

@@ -11,7 +11,7 @@
 
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -649,13 +649,14 @@ fn copy_then_remove(src: &Path, dest: &Path) -> io::Result<()> {
 fn copy_to(src: &Path, dest: &Path) -> io::Result<()> {
     let meta = fs::metadata(src)?;
     let res = (|| {
-        let mut input = fs::File::open(src)?;
+        let input = fs::File::open(src)?;
         let mut out = fs::OpenOptions::new()
             .write(true)
             .create_new(true) // never overwrite
             .mode(meta.permissions().mode() & 0o7777)
             .open(dest)?;
-        io::copy(&mut input, &mut out)?;
+        // Files in /proc can be endless; one byte more makes the check below fail.
+        io::copy(&mut input.take(meta.size().saturating_add(1)), &mut out)?;
         out.set_times(
             fs::FileTimes::new()
                 .set_accessed(meta.accessed()?)
