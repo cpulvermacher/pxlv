@@ -315,7 +315,7 @@ pub const SECTIONS: &[Section] = &[
             ),
             direct(
                 Cmd::Escape,
-                "Clear selection, leave fullscreen",
+                "Leave fullscreen, clear selection",
                 &[(NONE, Key::Escape)],
             ),
         ],

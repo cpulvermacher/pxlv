@@ -901,6 +901,75 @@ fn context_menu_has_no_folder_rename() {
     assert!(h.query_by_label("Rename current folder…").is_none());
 }
 
+#[test]
+fn fullscreen_acts_on_the_image_shown() {
+    let f = Fixture::new("fullscreen-marks");
+    let mut h = f.harness(f.dir().join("b.jpg"), Settings::default());
+    let delete_items = |h: &mut Harness<'_, App>| {
+        press_mod(h, Modifiers::SHIFT, Key::Delete);
+        let Dialog::ConfirmDelete { items, .. } = &h.state().dialog else {
+            panic!("no delete dialog");
+        };
+        let items: Vec<usize> = items.iter().map(|i| i.0).collect();
+        press(h, Key::Escape);
+        h.step();
+        items
+    };
+    press_mod(&mut h, Modifiers::COMMAND, Key::A);
+    press(&mut h, Key::Enter);
+    h.step();
+    assert!(h.state().fullscreen);
+    assert_eq!(delete_items(&mut h), [1]);
+    press(&mut h, Key::E);
+    h.step();
+    h.get_by_label("Move to trash"); // not "Move 5 files to trash"
+    press(&mut h, Key::Escape);
+    h.step();
+    // Esc leaves fullscreen first; the selection is still there.
+    press(&mut h, Key::Escape);
+    assert!(!h.state().fullscreen);
+    assert_eq!(delete_items(&mut h).len(), 5);
+    press(&mut h, Key::Escape);
+    assert!(h.state().marks.is_empty());
+}
+
+#[test]
+fn path_field_errors_and_home() {
+    let f = Fixture::new("path-field");
+    let mut h = f.harness(f.dir(), Settings::default());
+    let enter = |h: &mut Harness<'_, App>, path: &str| {
+        press_mod(h, Modifiers::COMMAND, Key::L);
+        h.step();
+        type_text(h, path);
+        h.step();
+        press(h, Key::Enter);
+        h.step();
+    };
+    enter(&mut h, "/no/such/folder");
+    h.get_by_label("No such file or folder");
+    assert_eq!(h.state().dir, f.dir());
+    assert_eq!(h.state().path_edit, "/no/such/folder");
+    // The field keeps the focus; editing removes the error.
+    type_text(&mut h, "x");
+    h.step();
+    h.step();
+    assert_eq!(h.state().path_edit, "/no/such/folderx");
+    assert!(h.query_by_label("No such file or folder").is_none());
+    // Esc after an error brings back the current path.
+    press(&mut h, Key::Enter);
+    h.step();
+    h.get_by_label("No such file or folder");
+    press(&mut h, Key::Escape);
+    h.step();
+    assert_eq!(h.state().path_edit, f.dir().display().to_string());
+    // Relative to the current folder.
+    enter(&mut h, "c.jpg");
+    wait(&mut h, "scan", |a| a.scan.is_none());
+    assert_eq!(h.state().selected, 2);
+    enter(&mut h, "~");
+    assert_eq!(Some(h.state().dir.clone()), dirs::home_dir());
+}
+
 /// The toolbar and status bar stay within the side panel, also when it is
 /// at its narrowest.
 #[test]
