@@ -1,8 +1,8 @@
 //! Image decoding: full-size (for the viewer) and reduced-size (for
-//! thumbnails). JPEG goes through libjpeg-turbo so that thumbnails can use
-//! DCT-domain scaling (decoding at 1/2, 1/4 or 1/8 size is several times
-//! faster than a full decode). Everything else goes through the `image` crate
-//! (WebP via image-webp, AVIF via dav1d, PNG, GIF, BMP, TIFF).
+//! thumbnails). JPEG goes through zune-jpeg directly so that thumbnails can use
+//! DCT-domain scaling (decoding at 1/2, 1/4 or 1/8 size). Everything else goes
+//! through the `image` crate (WebP via image-webp, AVIF via dav1d, PNG, GIF,
+//! BMP, TIFF).
 
 use std::io::Cursor;
 use std::path::Path;
@@ -11,6 +11,10 @@ use std::time::Duration;
 use fast_image_resize as fr;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::DecoderOptions;
+use zune_jpeg::{JpegDecoder, JpegScale};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -147,52 +151,56 @@ fn jpeg_orientation(data: &[u8]) -> Orientation {
 const MAX_PIXELS: usize = 128 << 20;
 
 /// Progressive JPEGs with more scans than this are rejected (a CPU-exhaustion
-/// vector; libjpeg-turbo's own tools use the same limit).
-const JPEG_SCAN_LIMIT: u32 = 500;
+/// vector).
+const JPEG_SCAN_LIMIT: usize = 500;
 
-/// DCT scale for decoding a `w` x `h` JPEG: the smallest of 1/8, 1/4, 1/2, 1
-/// that is at least `min_w` x `min_h`, made smaller as needed to stay within
-/// `MAX_PIXELS`. `None` if even 1/8 is too big.
-fn jpeg_scale(w: usize, h: usize, (min_w, min_h): (u32, u32)) -> Option<turbojpeg::ScalingFactor> {
-    let factors = [1, 2, 4, 8].map(|denom| turbojpeg::ScalingFactor::new(1, denom));
-    let idx = (0..factors.len())
-        .rev()
-        .find(|&i| factors[i].scale(w) >= min_w as usize && factors[i].scale(h) >= min_h as usize)
+/// DCT scale (1/n) for decoding a `w` x `h` JPEG: the smallest of 1/8, 1/4,
+/// 1/2, 1 that is at least `min_w` x `min_h`, made smaller as needed to stay
+/// within `MAX_PIXELS`. `None` if even 1/8 is too big.
+fn jpeg_scale(w: usize, h: usize, (min_w, min_h): (u32, u32)) -> Option<usize> {
+    let denoms = [1, 2, 4, 8];
+    let idx = denoms
+        .iter()
+        .rposition(|&d| w.div_ceil(d) >= min_w as usize && h.div_ceil(d) >= min_h as usize)
         .unwrap_or(0);
-    factors[idx..]
+    denoms[idx..]
         .iter()
         .copied()
-        .find(|f| f.scale(w).saturating_mul(f.scale(h)) <= MAX_PIXELS)
+        .find(|&d| w.div_ceil(d).saturating_mul(h.div_ceil(d)) <= MAX_PIXELS)
 }
 
-/// Decode a JPEG with turbojpeg at the smallest DCT scale that covers the size
+/// Decode a JPEG at the smallest DCT scale that covers the size
 /// `min_size(width, height)`. Images over `MAX_PIXELS` are decoded at a smaller
 /// DCT scale. Returns the image and the JPEG's unscaled dimensions.
 fn decode_jpeg_scaled(
     data: &[u8],
     min_size: impl Fn(u32, u32) -> (u32, u32),
 ) -> Result<(RgbaImage, (u32, u32))> {
-    let mut d = turbojpeg::Decompressor::new().map_err(|e| e.to_string())?;
-    d.set_scan_limit(JPEG_SCAN_LIMIT)
-        .map_err(|e| e.to_string())?;
-    let header = d.read_header(data).map_err(|e| e.to_string())?;
-    let min_size = min_size(header.width as u32, header.height as u32);
-    let factor = jpeg_scale(header.width, header.height, min_size)
-        .ok_or_else(|| format!("image too large ({} x {})", header.width, header.height))?;
-    d.set_scaling_factor(factor).map_err(|e| e.to_string())?;
-    let scaled = header.scaled(factor);
-    let mut img = turbojpeg::Image {
-        pixels: vec![0u8; scaled.width * scaled.height * 4],
-        width: scaled.width,
-        pitch: scaled.width * 4,
-        height: scaled.height,
-        format: turbojpeg::PixelFormat::RGBA,
+    let options = DecoderOptions::default()
+        .set_max_width(u16::MAX.into())
+        .set_max_height(u16::MAX.into())
+        .jpeg_set_max_scans(JPEG_SCAN_LIMIT)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut d = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    d.decode_headers().map_err(|e| e.to_string())?;
+    let (w, h) = d.dimensions().ok_or("no jpeg dimensions")?;
+    let denom = jpeg_scale(w, h, min_size(w as u32, h as u32))
+        .ok_or_else(|| format!("image too large ({w} x {h})"))?;
+    let scale = match denom {
+        2 => Some(JpegScale::Half),
+        4 => Some(JpegScale::Quarter),
+        8 => Some(JpegScale::Eighth),
+        _ => None,
     };
-    d.decompress(data, img.as_deref_mut())
-        .map_err(|e| e.to_string())?;
-    let img = RgbaImage::from_raw(scaled.width as u32, scaled.height as u32, img.pixels)
+    if let Some(scale) = scale {
+        d.set_options(options.jpeg_set_scale(scale));
+    }
+    let (sw, sh) = d.output_dimensions().ok_or("unsupported jpeg")?;
+    let mut pixels = vec![0u8; sw * sh * 4];
+    d.decode_into(&mut pixels).map_err(|e| e.to_string())?;
+    let img = RgbaImage::from_raw(sw as u32, sh as u32, pixels)
         .ok_or_else(|| "bad jpeg buffer".to_string())?;
-    Ok((img, (header.width as u32, header.height as u32)))
+    Ok((img, (w as u32, h as u32)))
 }
 
 fn decode_generic(data: &[u8]) -> Result<(RgbaImage, Orientation)> {
@@ -233,15 +241,8 @@ fn decode_oriented(data: &[u8], target: Target) -> Result<(RgbaImage, (u32, u32)
                 target.size(w, h)
             }
         };
-        match decode_jpeg_scaled(data, min_size) {
-            Ok((img, orig)) => (img, orig, o),
-            // Fall back to the pure-Rust decoder for odd JPEGs (e.g. CMYK quirks).
-            Err(_) => {
-                let (img, o) = decode_generic(data)?;
-                let orig = img.dimensions();
-                (img, orig, o)
-            }
-        }
+        let (img, orig) = decode_jpeg_scaled(data, min_size)?;
+        (img, orig, o)
     } else {
         let (img, o) = decode_generic(data)?;
         let orig = img.dimensions();
@@ -353,14 +354,14 @@ mod tests {
                 0 => Target::Full,
                 _ => Target::Fit(min as f32, min as f32),
             };
-            jpeg_scale(w, h, target.size(w as u32, h as u32)).map(|f| f.denom())
+            jpeg_scale(w, h, target.size(w as u32, h as u32))
         };
         assert_eq!(denom(4000, 3000, 0), Some(1));
         assert_eq!(denom(4000, 3000, 128), Some(8));
         assert_eq!(denom(4000, 3000, 1000), Some(4));
         assert_eq!(denom(4000, 3000, 1001), Some(2));
         // Both sides count: 1/2 is only 500 wide.
-        assert_eq!(jpeg_scale(1000, 1501, (501, 751)).unwrap().denom(), 1);
+        assert_eq!(jpeg_scale(1000, 1501, (501, 751)), Some(1));
         // 20000 x 20000 = 400 Mpx: full decodes drop to 1/2 (100 Mpx).
         assert_eq!(denom(20000, 20000, 0), Some(2));
         // Largest possible JPEG header.
@@ -409,6 +410,24 @@ mod tests {
                 (f.image.width, f.image.height, f.orig_width),
                 (200, 100, 800)
             );
+        }
+    }
+
+    #[test]
+    fn arithmetic_coded_jpeg() {
+        // 16 x 8, grayscale.
+        let data = b"\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x01\x00\x01\
+              \x00\x00\xff\xdb\x00\x43\x00\x0d\x09\x0a\x0b\x0a\x08\x0d\x0b\x0a\x0b\x0e\
+              \x0e\x0d\x0f\x13\x20\x15\x13\x12\x12\x13\x27\x1c\x1e\x17\x20\x2e\x29\x31\
+              \x30\x2e\x29\x2d\x2c\x33\x3a\x4a\x3e\x33\x36\x46\x37\x2c\x2d\x40\x57\x41\
+              \x46\x4c\x4e\x52\x53\x52\x32\x3e\x5a\x61\x5a\x50\x60\x4a\x51\x52\x4f\xff\
+              \xc9\x00\x0b\x08\x00\x08\x00\x10\x01\x01\x11\x00\xff\xcc\x00\x06\x00\x10\
+              \x10\x05\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xff\x00\x95\xb6\xc4\xf9\
+              \x79\xbb\x2d\x93\x5b\xc9\x32\xc8\xa2\xd3\x42\x76\xc6\xfc\x40\xff\xd9";
+        for (target, size) in [(Target::Full, (16, 8)), (Target::Scale(0.5), (8, 4))] {
+            let d = decode_view(data, 16384, target).unwrap();
+            assert_eq!((d.image.width, d.image.height), size);
+            assert!(d.image.pixels.iter().any(|&p| p != d.image.pixels[0]));
         }
     }
 
