@@ -1079,6 +1079,12 @@ fn zoom_keys_in_stream_mode() {
     h.step();
     assert_eq!(h.state().viewer.zoom, None);
     assert_eq!(selected_name(h.state()), "d.jpg");
+    // Also from the bottom of a large image: all of it is shown.
+    for key in [Key::Num1, Key::Space, Key::Z] {
+        press(&mut h, key);
+    }
+    assert_eq!(selected_name(h.state()), "d.jpg");
+    assert_eq!(h.state().viewer.offset, 0.0);
 }
 
 #[test]
@@ -1093,6 +1099,10 @@ fn stream_keeps_the_current_image_when_zooming_out_at_the_cursor() {
         h.step();
         assert_eq!(selected_name(h.state()), "a.jpg");
     }
+    // Scrolling up at the start doesn't move forward either.
+    press(&mut h, Key::ArrowUp);
+    h.step();
+    assert_eq!(selected_name(h.state()), "a.jpg");
 }
 
 #[test]
@@ -1119,22 +1129,24 @@ fn image_loading_above_the_view_moves_nothing() {
     wait(&mut h, "full resolution", |a| {
         loaded_width(a, "b.jpg") == 2000 && loaded_width(a, "a.jpg") == 2000
     });
-    // The bottom 200 points of `a`, which is not loaded.
+    // Scroll up to `a`, which is not loaded: `b` stays where it is.
     let key = key_for(&h.state().listing, 0);
-    h.state_mut().full.forget(key);
-    let v = &mut h.state_mut().viewer;
-    (v.anchor, v.offset) = (1, -200.0);
-    h.step();
-    let a = h.state();
-    assert!(a.viewer.anchor == 0 && loaded(a, "a.jpg").is_none());
-    wait(&mut h, "image", |a| loaded(a, "a.jpg").is_some());
-    h.step();
-    let v = &h.state().viewer;
-    assert!(
-        (1500.0 + 6.0 - v.offset - 200.0).abs() < 1.0,
-        "{}",
-        v.offset
-    );
+    let top_of_b = |a: &App| {
+        let above = if a.viewer.anchor == 0 { 1506.0 } else { 0.0 };
+        above - a.viewer.offset
+    };
+    for up in [200.0, 600.0] {
+        press(&mut h, Key::ArrowLeft);
+        press(&mut h, Key::ArrowRight);
+        h.state_mut().full.forget(key);
+        h.state_mut().viewer.pending_scroll = -up;
+        h.step();
+        assert!(loaded(h.state(), "a.jpg").is_none());
+        wait(&mut h, "image", |a| loaded(a, "a.jpg").is_some());
+        h.step();
+        let top = top_of_b(h.state());
+        assert!((top - up).abs() < 1.0, "{up} {top}");
+    }
 }
 
 #[test]
