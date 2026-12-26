@@ -28,6 +28,7 @@ assets = [
 
 [dependencies]
 crossbeam-channel = "0.5.17"
+dav1d = "0.11.1"
 dirs = "7.0.0"
 eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "wgpu", "default_fonts", "persistence", "system_fonts"] }
 egui = { version = "0.37.0", default-features = false }
@@ -36,6 +37,7 @@ image = { version = "0.25.10", default-features = false, features = ["avif-nativ
 libc = "0.2.191"
 lru = "0.19.2"
 md-5 = "0.11.0"
+mp4parse = "0.17.0"
 parking_lot = "0.13.0"
 percent-encoding = "2.3.2"
 png = "0.18.1"

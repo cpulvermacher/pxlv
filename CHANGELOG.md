@@ -1,5 +1,8 @@
 # Change Log
 
+## [Unreleased]
+- Folders with huge or broken image files no longer use up all memory; files over 512 MiB are not opened
+
 ## [0.19.1]
 - Path field: Tab completion, `~`, and mistyped paths turn red
 - In fullscreen, file operations only affect the image shown

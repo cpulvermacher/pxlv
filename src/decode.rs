@@ -4,17 +4,22 @@
 //! through the `image` crate (WebP via image-webp, AVIF via dav1d, PNG, GIF,
 //! BMP, TIFF).
 
-use std::io::Cursor;
+use std::fs::{File, OpenOptions};
+use std::io::{Cursor, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
 use fast_image_resize as fr;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
+use parking_lot::{Condvar, Mutex};
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::{JpegDecoder, JpegScale};
+
+use crate::avif;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -80,13 +85,14 @@ pub struct Decoded {
 /// Memory cap for the decoded frames of one animation; longer animations are
 /// cut short.
 const ANIM_MAX_BYTES: usize = 256 << 20;
+const ANIM_MAX_FRAMES: usize = 10_000;
 
 pub fn is_gif(data: &[u8]) -> bool {
     data.starts_with(b"GIF8")
 }
 
 /// All frames of an animated GIF (none if it has only one), each scaled to
-/// fit `max_dim`. Stops at `ANIM_MAX_BYTES`.
+/// fit `max_dim`. Stops at `ANIM_MAX_BYTES` or `ANIM_MAX_FRAMES`.
 fn decode_gif_frames(data: &[u8], max_dim: u32) -> Result<Vec<(Rgba, Duration)>> {
     use image::AnimationDecoder;
     let decoder =
@@ -105,7 +111,7 @@ fn decode_gif_frames(data: &[u8], max_dim: u32) -> Result<Vec<(Rgba, Duration)>>
         let delay = Duration::from_millis(if ms < 20 { 100 } else { ms });
         let img = fit_within(frame.into_buffer(), max_dim, max_dim)?;
         bytes += img.as_raw().len();
-        if bytes > ANIM_MAX_BYTES && !frames.is_empty() {
+        if (bytes > ANIM_MAX_BYTES && !frames.is_empty()) || frames.len() >= ANIM_MAX_FRAMES {
             break;
         }
         frames.push((Rgba::from_image(img), delay));
@@ -150,6 +156,56 @@ fn jpeg_orientation(data: &[u8]) -> Orientation {
 /// a tiny file can claim to be 65535 x 65535.
 const MAX_PIXELS: usize = 128 << 20;
 
+/// Progressive JPEGs need about 6 bytes per pixel to decode, at any scale.
+const MAX_PROGRESSIVE_PIXELS: usize = 2 * MAX_PIXELS;
+
+/// Larger files are not read.
+const MAX_FILE_BYTES: u64 = 512 << 20;
+
+/// Memory for decoding thumbnails, shared by all worker threads.
+static THUMB_BUDGET: Budget = Budget::new(2 << 30);
+
+/// Thumbnails of files over this size are made one at a time.
+const BIG_FILE_BYTES: u64 = 64 << 20;
+static BIG_FILE: Mutex<()> = Mutex::new(());
+
+struct Budget {
+    max: usize,
+    used: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// Part of a budget; returned on drop.
+struct Reserved<'a>(&'a Budget, usize);
+
+impl Budget {
+    const fn new(max: usize) -> Self {
+        Budget {
+            max,
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Wait until `bytes` are free, or nothing else is in use. A thread must
+    /// not reserve again while holding a reservation.
+    fn reserve(&self, bytes: usize) -> Reserved<'_> {
+        let mut used = self.used.lock();
+        while *used > 0 && used.saturating_add(bytes) > self.max {
+            self.freed.wait(&mut used);
+        }
+        *used += bytes;
+        Reserved(self, bytes)
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        *self.0.used.lock() -= self.1;
+        self.0.freed.notify_all();
+    }
+}
+
 /// Progressive JPEGs with more scans than this are rejected (a CPU-exhaustion
 /// vector).
 const JPEG_SCAN_LIMIT: usize = 500;
@@ -175,6 +231,7 @@ fn jpeg_scale(w: usize, h: usize, (min_w, min_h): (u32, u32)) -> Option<usize> {
 fn decode_jpeg_scaled(
     data: &[u8],
     min_size: impl Fn(u32, u32) -> (u32, u32),
+    before_alloc: &mut dyn FnMut(usize),
 ) -> Result<(RgbaImage, (u32, u32))> {
     let options = DecoderOptions::default()
         .set_max_width(u16::MAX.into())
@@ -196,6 +253,11 @@ fn decode_jpeg_scaled(
         d.set_options(options.jpeg_set_scale(scale));
     }
     let (sw, sh) = d.output_dimensions().ok_or("unsupported jpeg")?;
+    let progressive = d.info().is_some_and(|i| i.sof.is_progressive());
+    if progressive && w * h > MAX_PROGRESSIVE_PIXELS {
+        return Err(format!("image too large ({w} x {h}, progressive)"));
+    }
+    before_alloc(sw * sh * 4 + if progressive { w * h * 6 } else { 0 });
     let mut pixels = vec![0u8; sw * sh * 4];
     d.decode_into(&mut pixels).map_err(|e| e.to_string())?;
     let img = RgbaImage::from_raw(sw as u32, sh as u32, pixels)
@@ -203,16 +265,26 @@ fn decode_jpeg_scaled(
     Ok((img, (w as u32, h as u32)))
 }
 
-fn decode_generic(data: &[u8]) -> Result<(RgbaImage, Orientation)> {
+fn decode_generic(
+    data: &[u8],
+    before_alloc: &mut dyn FnMut(usize),
+) -> Result<(RgbaImage, Orientation)> {
     let reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
+    let is_avif = reader.format() == Some(ImageFormat::Avif);
+    if is_avif {
+        before_alloc(avif::check_size(data, MAX_PIXELS)? * 8);
+    }
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     // The decoder's own allocation limit doesn't cover the RGBA8 conversion
     // and orientation copies below, so bound the pixel count up front.
     let (w, h) = decoder.dimensions();
     if (w as usize).saturating_mul(h as usize) > MAX_PIXELS {
         return Err(format!("image too large ({w} x {h})"));
+    }
+    if !is_avif {
+        before_alloc((decoder.total_bytes() as usize).saturating_add(w as usize * h as usize * 4));
     }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
@@ -222,8 +294,13 @@ fn decode_generic(data: &[u8]) -> Result<(RgbaImage, Orientation)> {
 /// Decode with orientation applied. Formats that support cheap reduced-size
 /// decoding are only decoded at a size that covers `target`. Also returns the
 /// original dimensions (after orientation), which can be larger than the
-/// image if it was decoded at a reduced scale.
-fn decode_oriented(data: &[u8], target: Target) -> Result<(RgbaImage, (u32, u32))> {
+/// image if it was decoded at a reduced scale. `before_alloc` is called once
+/// with the approximate memory needed.
+fn decode_oriented(
+    data: &[u8],
+    target: Target,
+    before_alloc: &mut dyn FnMut(usize),
+) -> Result<(RgbaImage, (u32, u32))> {
     let (img, orig, orientation) = if is_jpeg(data) {
         let o = jpeg_orientation(data);
         let swap = matches!(
@@ -241,10 +318,10 @@ fn decode_oriented(data: &[u8], target: Target) -> Result<(RgbaImage, (u32, u32)
                 target.size(w, h)
             }
         };
-        let (img, orig) = decode_jpeg_scaled(data, min_size)?;
+        let (img, orig) = decode_jpeg_scaled(data, min_size, before_alloc)?;
         (img, orig, o)
     } else {
-        let (img, o) = decode_generic(data)?;
+        let (img, o) = decode_generic(data, before_alloc)?;
         let orig = img.dimensions();
         (img, orig, o)
     };
@@ -294,14 +371,17 @@ fn resize(img: RgbaImage, nw: u32, nh: u32) -> Result<RgbaImage> {
 pub fn decode_thumbnail(data: &[u8], size: u32) -> Result<Rgba> {
     // JPEG: decode at the smallest DCT scale that is still large enough, then
     // let fit_within do a high-quality final resize.
-    let (img, _) = decode_oriented(data, Target::Fit(size as f32, size as f32))?;
+    let mut reserved = None;
+    let (img, _) = decode_oriented(data, Target::Fit(size as f32, size as f32), &mut |bytes| {
+        reserved = Some(THUMB_BUDGET.reserve(bytes))
+    })?;
     Ok(Rgba::from_image(fit_within(img, size, size)?))
 }
 
 /// Decode an image at the size `target` needs (bounded by `max_dim`, typically
 /// the GPU texture limit, and by `MAX_PIXELS`).
 pub fn decode_view(data: &[u8], max_dim: u32, target: Target) -> Result<Decoded> {
-    let (img, (ow, oh)) = decode_oriented(data, target)?;
+    let (img, (ow, oh)) = decode_oriented(data, target, &mut |_| ())?;
     let (tw, th) = target.size(ow, oh);
     // A decoder or texture limit, so this is all there is.
     let limited = tw > img.width() || th > img.height() || tw.max(th) > max_dim;
@@ -327,8 +407,43 @@ pub fn decode_view(data: &[u8], max_dim: u32, target: Target) -> Result<Decoded>
     })
 }
 
+/// Read an image file and decode it to fit within `size` x `size`.
+pub fn file_thumbnail(path: &Path, size: u32) -> Result<Rgba> {
+    let (file, len) = open_file(path)?;
+    let _one_at_a_time = (len > BIG_FILE_BYTES).then(|| BIG_FILE.lock());
+    decode_thumbnail(&read_open(path, file, len)?, size)
+}
+
 pub fn read_file(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    let (file, len) = open_file(path)?;
+    read_open(path, file, len)
+}
+
+/// Open a regular file of acceptable size.
+fn open_file(path: &Path) -> Result<(File, u64)> {
+    let error = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK) // don't wait for the writer of a FIFO
+        .open(path)
+        .map_err(error)?;
+    let meta = file.metadata().map_err(error)?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{}: file too large", path.display()));
+    }
+    Ok((file, meta.len()))
+}
+
+/// Reads no more than `len`: files in /proc claim to be empty but can be endless.
+fn read_open(path: &Path, file: File, len: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(len)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -387,6 +502,66 @@ mod tests {
         bmp.extend_from_slice(&[0; 24]); // compression .. important colors
         let e = decode_view(&bmp, 16384, Target::Full).err().unwrap();
         assert!(e.contains("too large"), "{e}");
+    }
+
+    #[test]
+    fn rejects_huge_and_special_files() {
+        let dir = std::env::temp_dir().join(format!("pxlv-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.png");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(read_file(&path).unwrap(), b"abc");
+        // Sparse, takes no disk space.
+        let f = File::create(&path).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert!(read_file(&path).unwrap_err().contains("too large"));
+        assert!(file_thumbnail(&path, 128).is_err());
+        assert!(read_file(&dir).is_err());
+
+        let fifo = dir.join("fifo.png");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_file(&fifo).unwrap_err().contains("not a regular"));
+
+        // Reports a size of 0, but contains about 256 GiB.
+        #[cfg(target_os = "linux")]
+        {
+            let link = dir.join("link.jpg");
+            std::os::unix::fs::symlink("/proc/self/pagemap", &link).unwrap();
+            assert_eq!(read_file(&link).unwrap(), b"");
+            assert!(file_thumbnail(&link, 128).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_huge_progressive_jpeg() {
+        let img = RgbaImage::from_pixel(64, 64, image::Rgba([90, 90, 90, 255]));
+        let mut jpeg = encode(&img, image::ImageFormat::Jpeg);
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        jpeg[sof + 1] = 0xC2;
+        jpeg[sof + 5..sof + 9].fill(0xFF); // 65535 x 65535
+        let e = decode_thumbnail(&jpeg, 128).err().unwrap();
+        assert!(e.contains("too large"), "{e}");
+    }
+
+    #[test]
+    fn budget_waits_for_space() {
+        static BUDGET: Budget = Budget::new(100);
+        // More than the budget is fine when nothing else is in use.
+        let big = BUDGET.reserve(500);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let _a = BUDGET.reserve(60);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(big);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        t.join().unwrap();
+        assert_eq!(*BUDGET.used.lock(), 0);
     }
 
     #[test]
