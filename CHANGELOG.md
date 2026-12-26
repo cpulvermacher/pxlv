@@ -1,5 +1,9 @@
 # Change Log
 
+## [Unreleased]
+- Messages and errors of file operations are also shown in fullscreen
+- Zoom keys pressed in stream mode no longer take effect later in single mode
+
 ## [0.19.1]
 - Path field: Tab completion, `~`, and mistyped paths turn red
 - In fullscreen, file operations only affect the image shown

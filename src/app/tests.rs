@@ -934,6 +934,54 @@ fn fullscreen_acts_on_the_image_shown() {
 }
 
 #[test]
+fn messages_in_fullscreen() {
+    let f = Fixture::new("fullscreen-messages");
+    let mut h = f.harness(f.dir().join("b.jpg"), Settings::default());
+    press(&mut h, Key::Enter);
+    h.step();
+    assert!(h.state().fullscreen);
+    // Deleting fails: the file is already gone.
+    std::fs::remove_file(f.dir().join("b.jpg")).unwrap();
+    press_mod(&mut h, Modifiers::SHIFT, Key::Delete);
+    h.step();
+    h.get_by_label("Delete").click();
+    wait(&mut h, "error", |a| a.message.is_some());
+    h.step();
+    h.get_by_label_contains("Could not delete");
+    // Not for long, it covers the image.
+    let m = h.state_mut().message.as_mut().unwrap();
+    m.at = Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
+    h.step();
+    assert!(h.query_by_label_contains("Could not delete").is_none());
+    // Longer in the status bar.
+    press(&mut h, Key::Escape);
+    h.step();
+    assert!(!h.state().fullscreen);
+    h.get_by_label_contains("Could not delete");
+}
+
+#[test]
+fn zoom_keys_in_stream_mode_do_nothing() {
+    let f = Fixture::new("stream-zoom");
+    let mut h = f.harness(f.dir(), Settings::default());
+    menu(&mut h, Key::V, Key::S);
+    h.step();
+    press(&mut h, Key::Num1);
+    h.step();
+    menu(&mut h, Key::V, Key::S);
+    let key = key_for(&h.state().listing, 0);
+    wait(&mut h, "image", |a| {
+        matches!(a.full.peek(key), Some(FullEntry::Ready(_)))
+    });
+    h.step();
+    assert!(h.state().viewer.mode == Mode::Single);
+    assert_eq!(h.state().viewer.manual_zoom_pct(), None);
+    press(&mut h, Key::Num1);
+    h.step();
+    assert_eq!(h.state().viewer.manual_zoom_pct(), Some(100.0));
+}
+
+#[test]
 fn path_field_errors_and_home() {
     let f = Fixture::new("path-field");
     let mut h = f.harness(f.dir(), Settings::default());
