@@ -340,7 +340,7 @@ pub fn decode_view(data: &[u8], max_dim: u32, target: Target) -> Result<Decoded>
     };
     // A broken animation still shows its first frame.
     let frames = if is_gif(data) {
-        decode_gif_frames(data, max_dim).unwrap_or_default()
+        decode_gif_frames(data, max_dim.min(tw.max(th))).unwrap_or_default()
     } else {
         vec![]
     };
@@ -586,6 +586,16 @@ mod tests {
         // Scaled like the still image.
         let d = decode_view(&gif(&[(50, 100), (150, 100)]), 20, Target::Full).unwrap();
         assert_eq!((d.frames[0].0.width, d.frames[0].0.height), (20, 10));
+        // ...or to the size needed.
+        let data = gif(&[(50, 100), (150, 100)]);
+        let d = decode_view(&data, 16384, Target::Scale(0.5)).unwrap();
+        assert_eq!(d.frames.len(), 2);
+        assert!(
+            d.frames
+                .iter()
+                .all(|(f, _)| (f.width, f.height) == (d.image.width, d.image.height))
+        );
+        assert!(d.image.width < d.orig_width);
         // A single-frame GIF is a still image.
         assert!(
             decode_view(&gif(&[(50, 100)]), 16384, Target::Full)

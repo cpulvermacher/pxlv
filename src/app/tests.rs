@@ -1054,20 +1054,87 @@ fn zoom_keys_in_stream_mode() {
         assert_eq!(selected_name(h.state()), "b.jpg");
     }
     assert!(h.state().viewer.manual_zoom_pct().unwrap() < 10.0);
-    press(&mut h, Key::ArrowRight);
-    h.step();
-    assert_eq!(selected_name(h.state()), "c.jpg");
-    press(&mut h, Key::Space);
-    h.step();
-    assert_eq!(selected_name(h.state()), "d.jpg");
+    // Stepping starts from it, not from the image at the top.
+    for (key, name) in [
+        (Key::Space, "c.jpg"),
+        (Key::Minus, "c.jpg"),
+        (Key::Space, "d.jpg"),
+        (Key::Minus, "d.jpg"),
+        (Key::Backspace, "c.jpg"),
+        (Key::ArrowRight, "d.jpg"),
+        (Key::Minus, "d.jpg"),
+    ] {
+        press(&mut h, key);
+        h.step();
+        assert_eq!(selected_name(h.state()), name, "{key:?}");
+    }
 
     // Single mode has the same zoom; `Z` goes back to the fit.
     let zoom = h.state().viewer.zoom;
     menu(&mut h, Key::V, Key::S);
     assert_eq!(h.state().viewer.zoom, zoom);
     menu(&mut h, Key::V, Key::S);
+    press(&mut h, Key::Minus);
     press(&mut h, Key::Z);
+    h.step();
     assert_eq!(h.state().viewer.zoom, None);
+    assert_eq!(selected_name(h.state()), "d.jpg");
+}
+
+#[test]
+fn stream_keeps_the_current_image_when_zooming_out_at_the_cursor() {
+    let f = Fixture::new("stream-out");
+    let mut h = large_stream(&f);
+    h.event(egui::Event::PointerMoved(egui::pos2(1000.0, 500.0)));
+    h.step();
+    for _ in 0..8 {
+        h.event(egui::Event::Zoom(0.7));
+        h.step();
+        h.step();
+        assert_eq!(selected_name(h.state()), "a.jpg");
+    }
+}
+
+#[test]
+fn stream_zoom_without_room_for_images() {
+    let f = Fixture::new("stream-narrow");
+    let mut h = large_stream(&f);
+    h.set_size(egui::vec2(100.0, 800.0));
+    h.step();
+    for key in [Key::Num1, Key::Plus, Key::Minus] {
+        press(&mut h, key);
+    }
+    h.set_size(egui::vec2(1200.0, 800.0));
+    h.step();
+    h.step();
+    assert!(h.state().viewer.offset.is_finite() && h.state().viewer.pan.x.is_finite());
+}
+
+#[test]
+fn image_loading_above_the_view_moves_nothing() {
+    let f = Fixture::new("stream-load");
+    let mut h = large_stream(&f);
+    press(&mut h, Key::ArrowRight);
+    press(&mut h, Key::Num1);
+    wait(&mut h, "full resolution", |a| {
+        loaded_width(a, "b.jpg") == 2000 && loaded_width(a, "a.jpg") == 2000
+    });
+    // The bottom 200 points of `a`, which is not loaded.
+    let key = key_for(&h.state().listing, 0);
+    h.state_mut().full.forget(key);
+    let v = &mut h.state_mut().viewer;
+    (v.anchor, v.offset) = (1, -200.0);
+    h.step();
+    let a = h.state();
+    assert!(a.viewer.anchor == 0 && loaded(a, "a.jpg").is_none());
+    wait(&mut h, "image", |a| loaded(a, "a.jpg").is_some());
+    h.step();
+    let v = &h.state().viewer;
+    assert!(
+        (1500.0 + 6.0 - v.offset - 200.0).abs() < 1.0,
+        "{}",
+        v.offset
+    );
 }
 
 #[test]

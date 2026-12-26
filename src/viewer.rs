@@ -48,11 +48,12 @@ pub struct ViewerState {
     last_selected: Option<usize>,
     /// Single: where to put a tall image when it is (re)shown.
     align: Option<Edge>,
-    /// Stream: anchor index and its height when last laid out, to keep the
-    /// position when item heights change (fit-width toggle, resize).
-    anchor_h: Option<(usize, f32)>,
-    /// Stream: image that was selected or stepped to. It stays the current one
-    /// until the stream is scrolled, however small it is.
+    /// Stream: anchor index, its height when last laid out and whether it was
+    /// loaded, to keep the position when item heights change (fit-width toggle,
+    /// resize, loading).
+    anchor_h: Option<(usize, f32, bool)>,
+    /// Stream: image that was selected, stepped to or zoomed. It stays the
+    /// current one until the stream is scrolled, however small it is.
     pinned: Option<usize>,
     /// Size images are needed at, and since when (seconds).
     target: Option<(Target, f64)>,
@@ -198,8 +199,20 @@ impl ViewerState {
         } else {
             self.fit_upscale = !self.fit_upscale;
         }
+        self.fit_changed();
+    }
+
+    fn fit_changed(&mut self) {
         self.pan = Vec2::ZERO;
         self.align = Some(Edge::Top);
+        // Stream: stay at the current image, not the one at the top.
+        if let Some(sel) = self.last_selected {
+            if self.anchor != sel {
+                self.anchor = sel;
+                self.offset = 0.0;
+            }
+            self.pinned = Some(sel);
+        }
     }
 
     pub fn fit_mode(&self) -> FitMode {
@@ -218,8 +231,7 @@ impl ViewerState {
             self.fit_upscale = m == FitMode::WindowEnlarge;
         }
         self.zoom = None;
-        self.pan = Vec2::ZERO;
-        self.align = Some(Edge::Top);
+        self.fit_changed();
     }
 
     /// Manual zoom in percent, `None` when fitting.
@@ -236,8 +248,7 @@ impl ViewerState {
     pub fn toggle_fit_width(&mut self) {
         self.fit_width = !self.fit_width;
         self.zoom = None;
-        self.pan = Vec2::ZERO;
-        self.align = Some(Edge::Top);
+        self.fit_changed();
     }
 
     /// Size (points) of image `i` in the stream.
@@ -648,6 +659,9 @@ impl ViewerState {
             i += 1;
             old = size(self, i);
         }
+        if old.x <= 0.0 || old.y <= 0.0 {
+            return; // no room for images
+        }
         let p = pos.unwrap_or(vec2(vs.x / 2.0, (vs.y * PROBE).clamp(top, top + old.y)));
 
         let z = self
@@ -662,9 +676,8 @@ impl ViewerState {
         };
         self.zoom_request = None;
         self.zoom = Some(clamp_zoom(z * factor));
-        if gesture {
-            self.pinned = None;
-        }
+        // Zooming in at another image makes that the current one.
+        self.pinned = Some(if factor > 1.0 { i } else { sel });
 
         let new = size(self, i);
         let y = p.y - top;
@@ -703,13 +716,20 @@ impl ViewerState {
         let vs = view.size();
         let h = |this: &Self, i: usize| this.stream_item_size(listing, i, full, thumbs, vs, ppp).y;
 
-        // Item heights changed (fit-width toggled, view resized): keep the
-        // same relative position within the anchor image.
-        if let Some((a, old)) = self.anchor_h
+        let loaded = |i: usize| full_dims(listing, i, full).is_some();
+        if let Some((a, old, was_loaded)) = self.anchor_h
             && a == self.anchor
             && old > 0.0
         {
-            self.offset *= h(self, self.anchor) / old;
+            let new = h(self, a);
+            if !was_loaded && loaded(a) && self.offset > 0.0 && old - self.offset < vs.y {
+                // Loaded while scrolling up: what is below it stays in place.
+                self.offset += new - old;
+            } else {
+                // Fit-width toggled, view resized: keep the same relative
+                // position within the image.
+                self.offset *= new / old;
+            }
         }
         if self.pinned != Some(sel) {
             self.pinned = None;
@@ -735,6 +755,20 @@ impl ViewerState {
         // Image-by-image stepping (Space / PageDown etc.).
         let step = std::mem::take(&mut self.pending_step);
         match step.cmp(&0) {
+            // The current image can be further down than the anchor.
+            std::cmp::Ordering::Greater if sel > self.anchor => {
+                let bottom =
+                    (self.anchor..=sel).map(|i| h(self, i) + GAP).sum::<f32>() - GAP - self.offset;
+                let visible = bottom <= vs.y + 1.0;
+                self.anchor = if visible { (sel + 1).min(n - 1) } else { sel };
+                self.offset = 0.0;
+            }
+            std::cmp::Ordering::Less
+                if sel > self.anchor + 1 || (sel > self.anchor && self.offset <= 1.0) =>
+            {
+                self.anchor = sel - 1;
+                self.offset = 0.0;
+            }
             std::cmp::Ordering::Greater => {
                 let ha = h(self, self.anchor);
                 if ha - self.offset > vs.y + 1.0 {
@@ -778,7 +812,7 @@ impl ViewerState {
             self.offset = self.offset.clamp(0.0, (h(self, n - 1) - vs.y).max(0.0));
         }
 
-        self.anchor_h = Some((self.anchor, h(self, self.anchor)));
+        self.anchor_h = Some((self.anchor, h(self, self.anchor), loaded(self.anchor)));
 
         // Layout: anchor downwards, then upwards.
         let center = |w: f32| view.center().x + self.stream_pan(w, vs.x);
