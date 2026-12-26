@@ -31,9 +31,11 @@ pub struct ViewerState {
     /// Single mode: last fully decoded image shown (kept on screen while the
     /// next one decodes when `preview` is off).
     held: Option<u64>,
-    /// Stream: index of the image at the top of the view...
+    /// Stream: index of the current image, which the others are laid out
+    /// around...
     pub anchor: usize,
-    /// ...and how far (points) its top edge is above the view's top edge.
+    /// ...and how far (points) its top edge is above the view's top edge
+    /// (negative: below).
     pub offset: f32,
     /// Clicks don't change the image (they close a menu).
     pub ignore_clicks: bool,
@@ -46,15 +48,13 @@ pub struct ViewerState {
     pub pinch: Option<(f32, Option<Pos2>)>,
     wheel_acc: f32,
     last_selected: Option<usize>,
-    /// Single: where to put a tall image when it is (re)shown.
+    /// Where to put the image when it is (re)shown (single: if it is tall,
+    /// stream: if it fits in the view).
     align: Option<Edge>,
     /// Stream: anchor index, its height when last laid out and whether it was
-    /// loaded, to keep the position when item heights change (fit-width toggle,
+    /// loaded, to keep the position when its height changes (fit-width toggle,
     /// resize, loading).
     anchor_h: Option<(usize, f32, bool)>,
-    /// Stream: image that was selected, stepped to or zoomed. It stays the
-    /// current one until the stream is scrolled, however small it is.
-    pinned: Option<usize>,
     /// Size images are needed at, and since when (seconds).
     target: Option<(Target, f64)>,
     /// Current image (key) if it is decoded, and since when it is shown.
@@ -150,7 +150,6 @@ impl Default for ViewerState {
             wheel_acc: 0.0,
             last_selected: None,
             anchor_h: None,
-            pinned: None,
             target: None,
             shown: None,
             align: Some(Edge::Top),
@@ -187,7 +186,6 @@ impl ViewerState {
         self.pan = Vec2::ZERO;
         self.align = Some(Edge::Top);
         self.last_selected = Some(i);
-        self.pinned = Some(i);
     }
 
     /// `Z`: from a manual zoom, back to the automatic fit;
@@ -199,20 +197,8 @@ impl ViewerState {
         } else {
             self.fit_upscale = !self.fit_upscale;
         }
-        self.fit_changed();
-    }
-
-    fn fit_changed(&mut self) {
         self.pan = Vec2::ZERO;
         self.align = Some(Edge::Top);
-        // Stream: stay at the current image, not the one at the top.
-        if let Some(sel) = self.last_selected {
-            if self.anchor != sel {
-                self.anchor = sel;
-                self.offset = 0.0;
-            }
-            self.pinned = Some(sel);
-        }
     }
 
     pub fn fit_mode(&self) -> FitMode {
@@ -231,7 +217,8 @@ impl ViewerState {
             self.fit_upscale = m == FitMode::WindowEnlarge;
         }
         self.zoom = None;
-        self.fit_changed();
+        self.pan = Vec2::ZERO;
+        self.align = Some(Edge::Top);
     }
 
     /// Manual zoom in percent, `None` when fitting.
@@ -248,7 +235,8 @@ impl ViewerState {
     pub fn toggle_fit_width(&mut self) {
         self.fit_width = !self.fit_width;
         self.zoom = None;
-        self.fit_changed();
+        self.pan = Vec2::ZERO;
+        self.align = Some(Edge::Top);
     }
 
     /// Size (points) of image `i` in the stream.
@@ -313,9 +301,7 @@ impl ViewerState {
         };
         if self.last_selected != Some(sel) {
             // Selection changed by someone else.
-            if self.mode == Mode::Single || self.last_selected.is_none() {
-                self.on_external_select(sel);
-            }
+            self.on_external_select(sel);
         }
         let ppp = ui.ctx().pixels_per_point();
         let hovered = ui.rect_contains_pointer(rect);
@@ -622,75 +608,102 @@ impl ViewerState {
         self.pan.x.clamp(-max, max)
     }
 
-    /// Zoom the stream (keys, Ctrl+wheel, pinch). The point under the cursor
-    /// stays in place; with keys, a point of the current image.
+    /// Make image `to` the anchor; nothing moves on screen.
+    fn move_anchor(&mut self, to: usize, size: &impl Fn(&Self, usize) -> Vec2) {
+        while self.anchor < to {
+            self.offset -= size(self, self.anchor).y + GAP;
+            self.anchor += 1;
+        }
+        while self.anchor > to {
+            self.anchor -= 1;
+            self.offset += size(self, self.anchor).y + GAP;
+        }
+    }
+
+    /// Image at `y` (points below the view's top), with the gap below it.
+    fn image_at(&self, y: f32, n: usize, size: &impl Fn(&Self, usize) -> Vec2) -> usize {
+        let mut i = self.anchor;
+        let mut top = -self.offset;
+        while top > y && i > 0 {
+            i -= 1;
+            top -= size(self, i).y + GAP;
+        }
+        while i + 1 < n {
+            top += size(self, i).y + GAP;
+            if top > y {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// The anchor's height changed: keep the point of it at `y` in place (or
+    /// its edge, if it doesn't reach there).
+    fn rescale(&mut self, old: f32, new: f32, y: f32) {
+        let at = (self.offset + y).clamp(0.0, old);
+        self.offset += at * (new / old - 1.0);
+    }
+
+    /// No space above the first image; the last one can be scrolled to the top.
+    fn stream_limits(&mut self, view_h: f32, n: usize, size: &impl Fn(&Self, usize) -> Vec2) {
+        let mut i = self.anchor;
+        let mut top = -self.offset;
+        while top > 0.0 && i > 0 {
+            i -= 1;
+            top -= size(self, i).y + GAP;
+        }
+        self.offset += top.max(0.0);
+        if self.anchor == n - 1 {
+            let max = (size(self, n - 1).y - view_h).max(0.0);
+            self.offset = self.offset.min(max);
+        }
+    }
+
+    /// Zoom the stream (keys, Ctrl+wheel, pinch), keeping the point under the
+    /// cursor or, with keys, a point of the current image in place.
     #[allow(clippy::too_many_arguments)]
     fn stream_zoom(
         &mut self,
         ui: &Ui,
         view: Rect,
         listing: &Listing,
-        sel: usize,
         full: &FullStore,
-        thumbs: &ThumbStore,
         ppp: f32,
         hovered: bool,
+        size: &impl Fn(&Self, usize) -> Vec2,
     ) {
         let (factor, pos) = self.zoom_gesture(ui, view, hovered);
-        let gesture = factor != 1.0;
-        if self.zoom_request.is_none() && !gesture {
+        let req = self.zoom_request;
+        if req.is_none() && factor == 1.0 {
             return;
         }
-        let pos = pos.filter(|_| gesture).map(|p| p - view.min);
-        let vs = view.size();
-        let size = |this: &Self, i: usize| this.stream_item_size(listing, i, full, thumbs, vs, ppp);
-
-        // The image to zoom around; `top` is relative to the view.
-        let mut i = self.anchor;
-        let mut top = -self.offset;
-        let mut old = size(self, i);
-        loop {
-            let next = top + old.y + GAP;
-            let found = pos.map_or(i == sel, |p| p.y < next);
-            if found || i + 1 >= listing.len() || next >= vs.y {
-                break;
-            }
-            top = next;
-            i += 1;
-            old = size(self, i);
+        let current = self.anchor;
+        let mut p = vec2(view.width() / 2.0, view.height() * PROBE);
+        if let Some(pos) = pos.filter(|_| factor != 1.0) {
+            p = pos - view.min;
+            self.move_anchor(self.image_at(p.y, listing.len(), size), size);
         }
-        if old.x <= 0.0 || old.y <= 0.0 {
-            return; // no room for images
-        }
-        let p = pos.unwrap_or(vec2(vs.x / 2.0, (vs.y * PROBE).clamp(top, top + old.y)));
-
-        let z = self
+        let old = size(self, self.anchor);
+        let scale = self
             .zoom
-            .or_else(|| full_dims(listing, i, full).map(|d| old.x * ppp / d.x));
-        let z = match (self.zoom_request, z) {
-            (Some(ZoomReq::Actual), _) => 1.0,
-            (Some(req), Some(z)) => req.apply(z),
-            (None, Some(z)) => z,
-            // Scale not known yet: a key press waits until it is.
-            (_, None) => return,
-        };
-        self.zoom_request = None;
-        self.zoom = Some(clamp_zoom(z * factor));
+            .or_else(|| full_dims(listing, self.anchor, full).map(|d| old.x * ppp / d.x));
+        // Not loaded yet: a key press waits until it is.
+        if let Some(z) = scale
+            && old.min_elem() > 0.0
+        {
+            self.zoom_request = None;
+            let z = req.map_or(z, |r| r.apply(z));
+            self.zoom = Some(clamp_zoom(z * factor));
+            let new = size(self, self.anchor);
+            self.rescale(old.y, new.y, p.y);
+            let pan = self.stream_pan(old.x, view.width());
+            self.pan.x = pan + (p.x - view.width() / 2.0 - pan) * (1.0 - new.x / old.x);
+        }
         // Zooming in at another image makes that the current one.
-        self.pinned = Some(if factor > 1.0 { i } else { sel });
-
-        let new = size(self, i);
-        let y = p.y - top;
-        let y = if y <= old.y {
-            y * new.y / old.y
-        } else {
-            y - old.y + new.y // in the gap below
-        };
-        self.anchor = i;
-        self.offset = y - p.y;
-        self.anchor_h = None;
-        let pan = self.stream_pan(old.x, vs.x);
-        self.pan.x = pan + (p.x - vs.x / 2.0 - pan) * (1.0 - new.x / old.x);
+        if factor <= 1.0 {
+            self.move_anchor(current, size);
+        }
     }
 
     /// Returns the images to load, most important first.
@@ -709,32 +722,23 @@ impl ViewerState {
         out: &mut ViewerOut,
     ) -> Vec<usize> {
         let n = listing.len();
-        if self.anchor >= n {
-            self.anchor = sel.min(n - 1);
-            self.offset = 0.0;
-        }
         let vs = view.size();
-        let h = |this: &Self, i: usize| this.stream_item_size(listing, i, full, thumbs, vs, ppp).y;
-
+        let size = |this: &Self, i: usize| this.stream_item_size(listing, i, full, thumbs, vs, ppp);
         let loaded = |i: usize| full_dims(listing, i, full).is_some();
+
+        let height = size(self, self.anchor).y;
         if let Some((a, old, was_loaded)) = self.anchor_h
             && a == self.anchor
             && old > 0.0
         {
-            let new = h(self, a);
-            if !was_loaded && loaded(a) && self.offset > 0.0 && old - self.offset < vs.y {
-                // Loaded while scrolling up: what is below it stays in place.
-                self.offset += new - old;
-            } else {
-                // Fit-width toggled, view resized: keep the same relative
-                // position within the image.
-                self.offset *= new / old;
-            }
+            let bottom = old - self.offset;
+            let scrolled_up = !was_loaded && loaded(a) && self.offset > 0.0 && bottom < vs.y;
+            self.rescale(old, height, if scrolled_up { bottom } else { 0.0 });
         }
-        if self.pinned != Some(sel) {
-            self.pinned = None;
+        if self.align.take().is_some() && height <= vs.y {
+            self.offset = 0.0;
         }
-        self.stream_zoom(ui, view, listing, sel, full, thumbs, ppp, hovered);
+        self.stream_zoom(ui, view, listing, full, ppp, hovered, &size);
 
         // Scrolling.
         let mut dy = self.pending_scroll;
@@ -749,70 +753,44 @@ impl ViewerState {
             self.pan.x += resp.drag_delta().x;
         }
         if dy != 0.0 {
-            self.pinned = None;
+            let before = self.anchor;
+            self.offset += dy;
+            self.move_anchor(self.image_at(0.0, n, &size), &size);
+            self.stream_limits(vs.y, n, &size);
+            // Never backwards, e.g. with several images above that line.
+            let at = self.image_at(vs.y * PROBE, n, &size);
+            let to = if dy > 0.0 {
+                at.max(before)
+            } else {
+                at.min(before)
+            };
+            self.move_anchor(to, &size);
         }
-        self.offset += dy;
         // Image-by-image stepping (Space / PageDown etc.).
         let step = std::mem::take(&mut self.pending_step);
-        match step.cmp(&0) {
-            // The current image can be further down than the anchor.
-            std::cmp::Ordering::Greater if sel > self.anchor => {
-                let bottom =
-                    (self.anchor..=sel).map(|i| h(self, i) + GAP).sum::<f32>() - GAP - self.offset;
-                let visible = bottom <= vs.y + 1.0;
-                self.anchor = if visible { (sel + 1).min(n - 1) } else { sel };
-                self.offset = 0.0;
-            }
-            std::cmp::Ordering::Less
-                if sel > self.anchor + 1 || (sel > self.anchor && self.offset <= 1.0) =>
-            {
-                self.anchor = sel - 1;
-                self.offset = 0.0;
-            }
-            std::cmp::Ordering::Greater => {
-                let ha = h(self, self.anchor);
-                if ha - self.offset > vs.y + 1.0 {
-                    // Tall image: page within it first.
-                    self.offset = (self.offset + vs.y * 0.9).min(ha - vs.y);
-                } else if self.anchor + 1 < n {
-                    self.anchor += 1;
-                    self.offset = 0.0;
-                }
-            }
-            std::cmp::Ordering::Less => {
-                if self.offset > 1.0 {
-                    self.offset = (self.offset - vs.y * 0.9).max(0.0);
-                } else if self.anchor > 0 {
-                    self.anchor -= 1;
-                    self.offset = 0.0; // show the top of the previous image
-                }
-            }
-            std::cmp::Ordering::Equal => {}
-        }
-        if step != 0 {
-            self.pinned = Some(self.anchor);
-        }
-        // Normalize anchor/offset.
-        loop {
-            let ha = h(self, self.anchor) + GAP;
-            if self.offset >= ha && self.anchor + 1 < n {
-                self.offset -= ha;
+        let height = size(self, self.anchor).y;
+        if step > 0 {
+            if height - self.offset > vs.y + 1.0 {
+                // Show the rest of it first.
+                self.offset = if self.offset < 0.0 {
+                    0.0
+                } else {
+                    (self.offset + vs.y * 0.9).min(height - vs.y)
+                };
+            } else if self.anchor + 1 < n {
                 self.anchor += 1;
-            } else if self.offset < 0.0 && self.anchor > 0 {
+                self.offset = 0.0;
+            }
+        } else if step < 0 {
+            if self.offset > 1.0 {
+                self.offset = (self.offset - vs.y * 0.9).max(0.0);
+            } else if self.anchor > 0 {
                 self.anchor -= 1;
-                self.offset += h(self, self.anchor) + GAP;
-            } else {
-                break;
+                self.offset = 0.0; // show the top of the previous image
             }
         }
-        if self.anchor == 0 {
-            self.offset = self.offset.max(0.0);
-        }
-        if self.anchor == n - 1 {
-            self.offset = self.offset.clamp(0.0, (h(self, n - 1) - vs.y).max(0.0));
-        }
-
-        self.anchor_h = Some((self.anchor, h(self, self.anchor), loaded(self.anchor)));
+        self.stream_limits(vs.y, n, &size);
+        self.anchor_h = Some((self.anchor, size(self, self.anchor).y, loaded(self.anchor)));
 
         // Layout: anchor downwards, then upwards.
         let center = |w: f32| view.center().x + self.stream_pan(w, vs.x);
@@ -820,7 +798,7 @@ impl ViewerState {
         let mut y = view.top() - self.offset;
         let mut i = self.anchor;
         while i < n && y < view.bottom() {
-            let s = self.stream_item_size(listing, i, full, thumbs, vs, ppp);
+            let s = size(self, i);
             items.push((i, Rect::from_min_size(pos2(center(s.x) - s.x / 2.0, y), s)));
             y += s.y + GAP;
             i += 1;
@@ -830,7 +808,7 @@ impl ViewerState {
         let mut i = self.anchor;
         while i > 0 && y > view.top() {
             i -= 1;
-            let s = self.stream_item_size(listing, i, full, thumbs, vs, ppp);
+            let s = size(self, i);
             y -= s.y + GAP;
             items.push((i, Rect::from_min_size(pos2(center(s.x) - s.x / 2.0, y), s)));
         }
@@ -844,19 +822,7 @@ impl ViewerState {
             draw_item(ui, r, listing, i, full, thumbs, ppp, self.preview);
         }
 
-        // Current image: the pinned one, else the one a third down the view.
-        let probe = view.top() + vs.y * PROBE;
-        let cur = self
-            .pinned
-            .filter(|&p| items.iter().any(|&(i, _)| i == p))
-            .or_else(|| {
-                items
-                    .iter()
-                    .filter(|(_, r)| r.top() <= probe)
-                    .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
-                    .map(|&(i, _)| i)
-            })
-            .unwrap_or(self.anchor);
+        let cur = self.anchor;
         if cur != sel {
             out.select = Some(cur);
         }
