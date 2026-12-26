@@ -13,8 +13,6 @@ mod pool;
 mod scan;
 mod sizes;
 mod store;
-#[cfg(target_os = "linux")]
-mod system_theme;
 mod thumbs;
 mod tree;
 mod viewer;

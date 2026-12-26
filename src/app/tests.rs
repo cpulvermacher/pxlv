@@ -618,7 +618,7 @@ fn settings_dialog() {
 fn theme_setting() {
     let f = Fixture::new("theme");
     let mut h = f.harness(f.dir(), Settings::default());
-    assert_eq!(h.state().settings().theme, ThemePreference::System);
+    assert_eq!(h.state().settings().theme, DEFAULT_THEME);
     press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
     for (label, pref, theme) in [
         ("Light", ThemePreference::Light, egui::Theme::Light),
@@ -630,6 +630,9 @@ fn theme_setting() {
         assert_eq!(h.ctx.theme(), theme);
         assert_eq!(h.state().settings().theme, pref);
     }
+    // Buttons are at the right edge of the dialog.
+    let close = h.get_by_label("Close").rect();
+    assert!(close.left() > h.get_by_label("Dark").rect().right());
     let settings = Settings {
         theme: ThemePreference::Light,
         ..Settings::default()
