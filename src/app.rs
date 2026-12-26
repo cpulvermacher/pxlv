@@ -1521,7 +1521,8 @@ impl App {
         self.select(i);
     }
 
-    /// Right-click menu of the grid: the Edit menu plus "Clear selection".
+    /// Right-click menu of the grid: the Edit menu's file commands plus
+    /// "Clear selection".
     fn context_menu(&mut self, ui: &mut egui::Ui) {
         let mut run = self.menu_entries(ui, Menu::Edit, true);
         if !self.marks.is_empty() {
@@ -1540,29 +1541,26 @@ impl App {
         }
     }
 
-    /// The entries of `menu`; returns the clicked one. `sequence` shows the
-    /// whole key sequence ("E M") instead of the key inside the menu.
-    fn menu_entries(&self, ui: &mut egui::Ui, menu: Menu, sequence: bool) -> Option<Cmd> {
+    /// The entries of `menu`; returns the clicked one. In a `context` menu,
+    /// without folder commands and with the whole key sequence ("E M")
+    /// instead of the key inside the menu.
+    fn menu_entries(&self, ui: &mut egui::Ui, menu: Menu, context: bool) -> Option<Cmd> {
         let mut run = None;
-        let key_text = |c: &commands::Command| match (sequence, c.menu_key) {
+        let entries = || {
+            let all = menu.commands().iter();
+            all.filter(|c| !context || c.cmd != Cmd::RenameDir)
+        };
+        let key_text = |c: &commands::Command| match (context, c.menu_key) {
             (true, _) => c.sequence_text(menu).unwrap_or_default(),
             (false, Some(k)) => commands::shortcut_text(k),
             (false, None) => String::new(),
         };
         let row_h = ui.text_style_height(&egui::TextStyle::Button);
-        let chars = menu
-            .commands()
-            .iter()
-            .map(|c| key_text(c).len())
-            .max()
-            .unwrap_or(0);
+        let chars = entries().map(|c| key_text(c).len()).max().unwrap_or(0);
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let key_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M')) * chars as f32 + 4.0;
-        let checks = menu
-            .commands()
-            .iter()
-            .any(|c| self.checked(c.cmd).is_some());
-        for c in menu.commands() {
+        let checks = entries().any(|c| self.checked(c.cmd).is_some());
+        for c in entries() {
             let label = self.command_label(c);
             let mut atoms = egui::Atoms::default();
             if checks {
@@ -2200,7 +2198,7 @@ impl App {
         } else {
             l.name(i).into_owned()
         };
-        let mut details = vec![format!("{} / {}", fmt_n(i + 1), fmt_n(l.len()))];
+        let mut details = Vec::new();
         if let Some(FullEntry::Ready(f)) = self.full.peek(key_for(l, i)) {
             details.push(format!("{}×{}", f.orig[0], f.orig[1]));
         }

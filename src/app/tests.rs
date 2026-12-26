@@ -847,7 +847,7 @@ fn info_overlay() {
     let rect = {
         let info = h.get_by_label_contains("50×30");
         let text = info.value().unwrap();
-        assert!(text.starts_with("b.jpg\n2 / 5"), "{text}");
+        assert!(text.starts_with("b.jpg\n50×30"), "{text}");
         assert!(text.contains(&crate::sizes::fmt_size(size)), "{text}");
         info.rect()
     };
@@ -869,10 +869,36 @@ fn info_overlay() {
     // Also in fullscreen.
     press(&mut h, Key::Enter);
     h.step();
-    h.get_by_label_contains("c.jpg\n3 / 5");
+    h.get_by_label_contains("c.jpg\n");
     menu(&mut h, Key::V, Key::I);
     h.step();
-    assert!(h.query_by_label_contains("3 / 5").is_none());
+    assert!(h.query_by_label_contains("c.jpg\n").is_none());
+}
+
+#[test]
+fn context_menu_has_no_folder_rename() {
+    let f = Fixture::new("context-menu");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press(&mut h, Key::E);
+    h.step();
+    h.get_by_label("Rename current folder…");
+    press(&mut h, Key::Escape);
+    h.step();
+    let pos = egui::pos2(60.0, 400.0); // a thumbnail in the grid
+    h.hover_at(pos);
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.step();
+    h.get_by_label("Rename…");
+    assert!(h.query_by_label("Rename current folder…").is_none());
 }
 
 /// The toolbar and status bar stay within the side panel, also when it is
