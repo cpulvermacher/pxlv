@@ -134,8 +134,12 @@ pub struct App {
     path_edit: String,
     /// Focus the path field in the next frame that shows the toolbar.
     focus_path: bool,
-    /// Why the typed path could not be opened; shown below the field.
+    /// Why the typed path could not be opened (red, reason as tooltip).
     path_error: Option<String>,
+    /// Folder names to complete the typed path with.
+    path_dirs: Option<PathDirs>,
+    /// The arrow keys were used in the completion list: Enter accepts.
+    path_picked: bool,
     recursive: bool,
     show_hidden: bool,
     selected: usize,
@@ -318,6 +322,8 @@ impl App {
             path_edit: String::new(),
             focus_path: false,
             path_error: None,
+            path_dirs: None,
+            path_picked: false,
             recursive: settings.recursive,
             show_hidden: settings.show_hidden,
             selected: 0,
@@ -2031,40 +2037,7 @@ impl App {
             if ui.button("Up").on_hover_text(hint(Cmd::Parent)).clicked() {
                 self.run(ui.ctx(), Cmd::Parent);
             }
-            let te = egui::TextEdit::singleline(&mut self.path_edit)
-                .hint_text("Folder or image path")
-                .desired_width(ui.available_width() - 32.0)
-                .text_color_opt(
-                    self.path_error
-                        .as_ref()
-                        .map(|_| ui.visuals().error_fg_color),
-                )
-                .show(ui);
-            let r = te.response;
-            if std::mem::take(&mut self.focus_path) {
-                r.request_focus();
-                let mut state = te.state;
-                state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(self.path_edit.chars().count()),
-                    )));
-                state.store(ui.ctx(), r.id);
-            }
-            if r.changed() {
-                self.path_error = None;
-            }
-            if r.lost_focus() {
-                if ui.input(|i| i.key_pressed(Key::Enter)) {
-                    self.open_typed_path();
-                    if self.path_error.is_some() {
-                        r.request_focus();
-                    }
-                } else if self.path_error.take().is_some() {
-                    self.path_edit = self.dir.display().to_string();
-                }
-            }
+            let r = self.path_field(ui);
             // Recent directories: a ▾ button whose list drops down below the
             // path field, at least as wide as the field.
             let mut go = None;
@@ -2119,9 +2092,95 @@ impl App {
                 }
             }
         });
-        if let Some(e) = &self.path_error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+    }
+
+    /// The path, editable, with a list of matching folders while typing.
+    fn path_field(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let id = ui.make_persistent_id("path");
+        let mut text = std::mem::take(&mut self.path_edit);
+        let typing = ui.memory(|m| m.has_focus(id)) && Path::new(&text) != self.dir;
+        if !typing {
+            self.path_dirs = None;
+            self.path_picked = false;
         }
+        self.path_picked |=
+            ui.input(|i| i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowUp));
+        let mut accept_keys = vec![Key::Tab];
+        if self.path_picked {
+            accept_keys.push(Key::Enter);
+        }
+        let edit = egui::TextEdit::singleline(&mut text)
+            .hint_text("Folder or image path")
+            .desired_width(ui.available_width() - 32.0)
+            .lock_focus(typing) // Tab completes
+            .text_color_opt(
+                self.path_error
+                    .as_ref()
+                    .map(|_| ui.visuals().error_fg_color),
+            );
+        let out = egui::CompletionPopup::new(id)
+            .word_boundary(|c| c == '/')
+            .align(egui::RectAlign::BOTTOM_START)
+            .accept_keys(accept_keys)
+            .show(
+                ui,
+                edit,
+                |q| {
+                    if typing { self.complete_dir(q) } else { vec![] }
+                },
+            );
+        self.path_edit = text;
+        let mut r = out.text_edit.response.response;
+        if std::mem::take(&mut self.focus_path) {
+            r.request_focus();
+            let mut state = out.text_edit.state;
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(self.path_edit.chars().count()),
+                )));
+            state.store(ui.ctx(), r.id);
+        }
+        if r.changed() || out.accepted.is_some() {
+            self.path_error = None;
+            self.path_picked = false;
+        }
+        if r.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.open_typed_path();
+                if self.path_error.is_some() {
+                    r.request_focus();
+                }
+            } else if self.path_error.take().is_some() {
+                self.path_edit = self.dir.display().to_string();
+            }
+        }
+        if let Some(e) = &self.path_error {
+            r = r.on_hover_text(e);
+        }
+        r
+    }
+
+    /// Folders that start with the name being typed. They are listed on a
+    /// thread, once per parent folder.
+    fn complete_dir(&mut self, q: &egui::CompletionQuery<'_>) -> Vec<egui::Suggestion> {
+        let head: String = q.text.chars().take(q.word_range.start.0).collect();
+        let parent = self.resolve_target(&head);
+        if self.path_dirs.as_ref().is_none_or(|d| d.parent != parent) {
+            self.path_dirs = Some(PathDirs::list(parent, self.sort, self.ctx.clone()));
+        }
+        let dirs = self.path_dirs.as_mut().unwrap();
+        if let Ok(names) = dirs.rx.try_recv() {
+            dirs.names = names;
+        }
+        let hidden = self.show_hidden || q.word.starts_with('.');
+        dirs.names
+            .iter()
+            .filter(|n| n.starts_with(q.word) && (hidden || !n.starts_with('.')))
+            .take(100)
+            .map(|n| egui::Suggestion::new(format!("{n}/")).content(n.clone()))
+            .collect()
     }
 
     /// Go to the folder or image typed into the path field.
@@ -2360,6 +2419,35 @@ impl App {
         }
         parts.push(format!("thumbnails: {} queued", self.thumbs.pending()));
         ui.weak(parts.join(" · "));
+    }
+}
+
+/// The folders in `parent`, for completing a typed path.
+struct PathDirs {
+    parent: PathBuf,
+    names: Vec<String>,
+    rx: crossbeam_channel::Receiver<Vec<String>>,
+}
+
+impl PathDirs {
+    fn list(parent: PathBuf, sort: Sort, ctx: egui::Context) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let dir = parent.clone();
+        std::thread::spawn(move || {
+            let names = crate::scan::list_subdirs(&dir, true, sort)
+                .into_iter()
+                // Names that aren't UTF-8 can't be typed.
+                .filter(|(_, path)| path.file_name().is_some_and(|n| n.to_str().is_some()))
+                .map(|(name, _)| name)
+                .collect();
+            let _ = tx.send(names);
+            ctx.request_repaint();
+        });
+        PathDirs {
+            parent,
+            names: vec![],
+            rx,
+        }
     }
 }
 
