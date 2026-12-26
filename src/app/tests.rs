@@ -427,6 +427,65 @@ fn move_into_new_folder() {
 }
 
 #[test]
+fn move_dialog_completes_folders() {
+    let f = Fixture::new("move-complete");
+    for d in ["alps/deep", "alpha", "beta"] {
+        std::fs::create_dir_all(f.dir().join(d)).unwrap();
+    }
+    let mut h = f.harness(f.dir().join("a.jpg"), Settings::default());
+    fn text(a: &App) -> &str {
+        match &a.dialog {
+            Dialog::Move { text, .. } => text,
+            _ => panic!("no move dialog"),
+        }
+    }
+    let listed = |h: &mut Harness<'_, App>| {
+        wait(h, "folder names", |a| match &a.dialog {
+            Dialog::Move { completion, .. } => completion
+                .dirs
+                .as_ref()
+                .is_some_and(|d| !d.names.is_empty()),
+            _ => false,
+        });
+        h.step();
+    };
+    let base = f.dir().display().to_string();
+    menu(&mut h, Key::E, Key::M);
+    h.step();
+    press_mod(&mut h, Modifiers::COMMAND, Key::A);
+    type_text(&mut h, &format!("{base}/al"));
+    h.step();
+    listed(&mut h);
+    // Esc closes the list, not the dialog.
+    h.get_by_label("alps");
+    press(&mut h, Key::Escape);
+    h.step();
+    assert!(h.query_by_label("alps").is_none());
+    type_text(&mut h, "p");
+    h.step();
+    h.step();
+    // A click completes too.
+    h.get_by_label("alpha").click();
+    h.step();
+    h.step();
+    assert_eq!(text(h.state()), format!("{base}/alpha/"));
+    press_mod(&mut h, Modifiers::COMMAND, Key::A);
+    type_text(&mut h, &format!("{base}/al"));
+    h.step();
+    listed(&mut h);
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Tab);
+    assert_eq!(text(h.state()), format!("{base}/alps/"));
+    h.step();
+    listed(&mut h);
+    h.get_by_label("deep");
+    // Enter moves to the folder typed, not to the suggestion.
+    press(&mut h, Key::Enter);
+    wait(&mut h, "move", |a| a.op.is_none() && a.listing.len() == 4);
+    assert!(f.dir().join("alps/a.jpg").is_file());
+}
+
+#[test]
 fn preview_setting_is_restored() {
     let f = Fixture::new("preview");
     let settings = Settings {
@@ -771,6 +830,26 @@ fn menus_open_and_close_with_keys() {
 }
 
 #[test]
+fn menus_open_with_alt() {
+    let f = Fixture::new("menu-alt");
+    let mut h = f.harness(f.dir(), Settings::default());
+    for m in Menu::ALL {
+        press_mod(&mut h, Modifiers::ALT, m.key());
+        assert_eq!(open_menu(&h), Some(m));
+        press(&mut h, Key::Escape);
+        assert_eq!(open_menu(&h), None);
+    }
+    // The second key works with Alt released or still held.
+    press_mod(&mut h, Modifiers::ALT, Key::V);
+    press(&mut h, Key::I);
+    assert!(h.state().info);
+    press_mod(&mut h, Modifiers::ALT, Key::V);
+    press_mod(&mut h, Modifiers::ALT, Key::I);
+    assert!(!h.state().info);
+    assert_eq!(open_menu(&h), None);
+}
+
+#[test]
 fn menu_keys_in_one_frame() {
     let f = Fixture::new("menu-fast");
     let mut h = f.harness(f.dir(), Settings::default());
@@ -979,7 +1058,10 @@ fn path_field_completes_folders() {
     let mut h = f.harness(f.dir(), Settings::default());
     let listed = |h: &mut Harness<'_, App>| {
         wait(h, "folder names", |a| {
-            a.path_dirs.as_ref().is_some_and(|d| !d.names.is_empty())
+            a.path_completion
+                .dirs
+                .as_ref()
+                .is_some_and(|d| !d.names.is_empty())
         });
         h.step();
     };
@@ -987,7 +1069,7 @@ fn path_field_completes_folders() {
     press_mod(&mut h, Modifiers::COMMAND, Key::L);
     h.step();
     h.step();
-    assert!(h.state().path_dirs.is_none()); // nothing typed yet
+    assert!(h.state().path_completion.dirs.is_none()); // nothing typed yet
     type_text(&mut h, &format!("{base}/al"));
     h.step();
     listed(&mut h);
