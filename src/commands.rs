@@ -345,7 +345,7 @@ pub fn get(cmd: Cmd) -> &'static Command {
 }
 
 /// The command `key` runs while `menu` is open: an entry's menu key or the
-/// direct key shown next to it.
+/// direct key shown next to it. Alt may still be held from opening the menu.
 pub fn in_menu(menu: Menu, mods: Modifiers, key: Key) -> Option<Cmd> {
     menu.commands()
         .iter()
@@ -354,6 +354,7 @@ pub fn in_menu(menu: Menu, mods: Modifiers, key: Key) -> Option<Cmd> {
                 .iter()
                 .chain(c.direct)
                 .any(|&(m, k)| k == key && mods.matches_exact(m))
+                || (mods.matches_exact(Modifiers::ALT) && c.menu_key == Some((NONE, key)))
         })
         .map(|c| c.cmd)
 }
@@ -413,6 +414,7 @@ mod tests {
     fn keys_are_unique() {
         let mut direct: Vec<Shortcut> = all().flat_map(|c| c.direct).copied().collect();
         direct.extend(Menu::ALL.map(|m| (NONE, m.key())));
+        direct.extend(Menu::ALL.map(|m| (Modifiers::ALT, m.key())));
         for (i, a) in direct.iter().enumerate() {
             assert!(!direct[i + 1..].contains(a), "{a:?} is used twice");
         }

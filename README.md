@@ -29,7 +29,7 @@ set.
 ## Keys
 
 Commands are grouped in five menus: **F**ile, **E**dit, **V**iew, **S**ort and **G**o.
-Press the underlined letter, then the key shown next to the entry; for example,
+Press the underlined letter (with or without Alt), then the key shown next to the entry; for example,
 `E` `M` moves files. The menus also work with the mouse, and in fullscreen they
 open over the image. Esc or any key that isn't listed closes a menu. Common
 commands also have a direct key.
@@ -42,7 +42,7 @@ commands also have a direct key.
 | `F` `Q` | `Ctrl+Q` | quit |
 | `E` `U` | `Ctrl+Z` | undo the last move, copy (copies go to the trash), trash or rename |
 | `E` `O` | | open up to 20 files with another application (`1`–`9` or Enter to pick; changed files are reloaded when you return) |
-| `E` `M` | | move to folder… (creates the folder if it's missing) |
+| `E` `M` | | move to folder… (Tab completes folder names; creates the folder if it's missing) |
 | `E` `C` | | copy to folder… (same dialog; never overwrites, keeps timestamps) |
 | `E` `R` | | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |
 | `E` `F` | | rename the current folder (other folders: right-click in the tree) |

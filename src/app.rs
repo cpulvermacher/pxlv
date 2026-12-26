@@ -36,6 +36,9 @@ enum Dialog {
         listing_id: u64,
         copy: bool,
         text: String,
+        /// Edited by hand: folder names are completed.
+        typed: bool,
+        completion: DirCompletion,
         error: Option<String>,
         focus: bool,
     },
@@ -136,10 +139,7 @@ pub struct App {
     focus_path: bool,
     /// Why the typed path could not be opened (red, reason as tooltip).
     path_error: Option<String>,
-    /// Folder names to complete the typed path with.
-    path_dirs: Option<PathDirs>,
-    /// The arrow keys were used in the completion list: Enter accepts.
-    path_picked: bool,
+    path_completion: DirCompletion,
     recursive: bool,
     show_hidden: bool,
     selected: usize,
@@ -322,8 +322,7 @@ impl App {
             path_edit: String::new(),
             focus_path: false,
             path_error: None,
-            path_dirs: None,
-            path_picked: false,
+            path_completion: DirCompletion::default(),
             recursive: settings.recursive,
             show_hidden: settings.show_hidden,
             selected: 0,
@@ -753,6 +752,8 @@ impl App {
             listing_id: self.listing.id,
             copy,
             text,
+            typed: false,
+            completion: DirCompletion::default(),
             error: None,
             focus: true,
         };
@@ -1023,6 +1024,8 @@ impl App {
                 listing_id,
                 copy,
                 mut text,
+                mut typed,
+                mut completion,
                 mut error,
                 focus,
             } => {
@@ -1046,13 +1049,17 @@ impl App {
                     });
                     ui.add_space(10.0);
                     ui.label("Destination folder:");
-                    let te =
-                        ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
+                    let id = ui.make_persistent_id("target");
+                    let edit = egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY);
+                    let (out, changed) = self.folder_edit(ui, id, edit, typed, &mut completion);
+                    let te = out.response.response;
                     if focus {
                         te.request_focus();
                     }
-                    if te.changed() {
+                    if changed {
+                        typed = true;
                         error = None;
+                        ui.ctx().request_repaint();
                     }
                     if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         confirm = true;
@@ -1072,6 +1079,7 @@ impl App {
                             let r = ui.selectable_label(false, d.display().to_string());
                             if r.clicked() {
                                 text = d.display().to_string();
+                                typed = false;
                             }
                             if r.double_clicked() {
                                 confirm = true;
@@ -1126,6 +1134,8 @@ impl App {
                     listing_id,
                     copy,
                     text,
+                    typed,
+                    completion,
                     error,
                     focus: false,
                 };
@@ -1738,9 +1748,9 @@ impl App {
         }
     }
 
-    /// Menu letters and the key after them. Takes the events in order, so
-    /// both keys may arrive in the same frame. Returns whether the keyboard
-    /// belonged to a menu in this frame.
+    /// Menu letters (also with Alt) and the key after them. Takes the events
+    /// in order, so both keys may arrive in the same frame. Returns whether
+    /// the keyboard belonged to a menu in this frame.
     fn handle_menu_keys(&mut self, ctx: &egui::Context) -> bool {
         let was_open = Menu::ALL
             .into_iter()
@@ -1764,7 +1774,8 @@ impl App {
                 }
                 let Some(menu) = open else {
                     let menu = Menu::ALL.into_iter().find(|m| m.key() == *key);
-                    if menu.is_none() || *repeat || !modifiers.is_none() {
+                    let plain = modifiers.is_none() || modifiers.matches_exact(Modifiers::ALT);
+                    if menu.is_none() || *repeat || !plain {
                         return true;
                     }
                     open = menu;
@@ -2099,41 +2110,22 @@ impl App {
         let id = ui.make_persistent_id("path");
         let mut text = std::mem::take(&mut self.path_edit);
         let typing = ui.memory(|m| m.has_focus(id)) && Path::new(&text) != self.dir;
-        if !typing {
-            self.path_dirs = None;
-            self.path_picked = false;
-        }
-        self.path_picked |=
-            ui.input(|i| i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowUp));
-        let mut accept_keys = vec![Key::Tab];
-        if self.path_picked {
-            accept_keys.push(Key::Enter);
-        }
+        let color = self
+            .path_error
+            .as_ref()
+            .map(|_| ui.visuals().error_fg_color);
         let edit = egui::TextEdit::singleline(&mut text)
             .hint_text("Folder or image path")
             .desired_width(ui.available_width() - 32.0)
-            .lock_focus(typing) // Tab completes
-            .text_color_opt(
-                self.path_error
-                    .as_ref()
-                    .map(|_| ui.visuals().error_fg_color),
-            );
-        let out = egui::CompletionPopup::new(id)
-            .word_boundary(|c| c == '/')
-            .align(egui::RectAlign::BOTTOM_START)
-            .accept_keys(accept_keys)
-            .show(
-                ui,
-                edit,
-                |q| {
-                    if typing { self.complete_dir(q) } else { vec![] }
-                },
-            );
+            .text_color_opt(color);
+        let mut completion = std::mem::take(&mut self.path_completion);
+        let (out, changed) = self.folder_edit(ui, id, edit, typing, &mut completion);
+        self.path_completion = completion;
         self.path_edit = text;
-        let mut r = out.text_edit.response.response;
+        let mut r = out.response.response;
         if std::mem::take(&mut self.focus_path) {
             r.request_focus();
-            let mut state = out.text_edit.state;
+            let mut state = out.state;
             state
                 .cursor
                 .set_char_range(Some(egui::text::CCursorRange::two(
@@ -2142,9 +2134,8 @@ impl App {
                 )));
             state.store(ui.ctx(), r.id);
         }
-        if r.changed() || out.accepted.is_some() {
+        if changed {
             self.path_error = None;
-            self.path_picked = false;
         }
         if r.lost_focus() {
             if ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -2162,15 +2153,60 @@ impl App {
         r
     }
 
+    /// Shows `edit` with a list of matching folders while `typing`. Also
+    /// returns whether the text changed, by typing or by completion.
+    fn folder_edit(
+        &self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        edit: egui::TextEdit<'_>,
+        typing: bool,
+        completion: &mut DirCompletion,
+    ) -> (egui::text_edit::TextEditOutput, bool) {
+        if !typing {
+            *completion = DirCompletion::default();
+        }
+        completion.picked |=
+            ui.input(|i| i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowUp));
+        let mut accept_keys = vec![Key::Tab];
+        if completion.picked {
+            accept_keys.push(Key::Enter);
+        }
+        let out = egui::CompletionPopup::new(id)
+            .word_boundary(|c| c == '/')
+            .align(egui::RectAlign::BOTTOM_START)
+            .accept_keys(accept_keys)
+            .show(
+                ui,
+                edit.lock_focus(typing), // Tab completes
+                |q| {
+                    if typing {
+                        self.complete_dir(q, &mut completion.dirs)
+                    } else {
+                        vec![]
+                    }
+                },
+            );
+        let changed = out.text_edit.response.response.changed() || out.accepted.is_some();
+        if changed {
+            completion.picked = false;
+        }
+        (out.text_edit, changed)
+    }
+
     /// Folders that start with the name being typed. They are listed on a
     /// thread, once per parent folder.
-    fn complete_dir(&mut self, q: &egui::CompletionQuery<'_>) -> Vec<egui::Suggestion> {
+    fn complete_dir(
+        &self,
+        q: &egui::CompletionQuery<'_>,
+        listed: &mut Option<PathDirs>,
+    ) -> Vec<egui::Suggestion> {
         let head: String = q.text.chars().take(q.word_range.start.0).collect();
         let parent = self.resolve_target(&head);
-        if self.path_dirs.as_ref().is_none_or(|d| d.parent != parent) {
-            self.path_dirs = Some(PathDirs::list(parent, self.sort, self.ctx.clone()));
+        if listed.as_ref().is_none_or(|d| d.parent != parent) {
+            *listed = Some(PathDirs::list(parent, self.sort, self.ctx.clone()));
         }
-        let dirs = self.path_dirs.as_mut().unwrap();
+        let dirs = listed.as_mut().unwrap();
         if let Ok(names) = dirs.rx.try_recv() {
             dirs.names = names;
         }
@@ -2251,7 +2287,6 @@ impl App {
         let modes = [
             (self.recursive, "Recursive"),
             (self.viewer.mode == Mode::Stream, "Stream"),
-            (self.show_hidden, "Hidden files"),
             (self.sort.key == SortKey::Date, "By date"),
             (self.sort.descending, "Descending"),
         ];
@@ -2420,6 +2455,14 @@ impl App {
         parts.push(format!("thumbnails: {} queued", self.thumbs.pending()));
         ui.weak(parts.join(" · "));
     }
+}
+
+/// State of the folder completion of a text field.
+#[derive(Default)]
+struct DirCompletion {
+    dirs: Option<PathDirs>,
+    /// The arrow keys were used in the list: Enter accepts.
+    picked: bool,
 }
 
 /// The folders in `parent`, for completing a typed path.
