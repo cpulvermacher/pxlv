@@ -1,5 +1,10 @@
 # Change Log
 
+## [0.19.0]
+- Images use the full window height: menus, path and fit mode are above the folder tree, the status bar is below the thumbnails
+- Info overlay (`V` `I`) with name, dimensions, size and date of the image, which are no longer in the status bar
+- "Preview while loading" is only in the settings (was `V` `P`)
+
 ## [0.18.0] (pre-release)
 - JPEGs are decoded with zune-jpeg (Rust) instead of libjpeg-turbo; building no longer needs CMake and NASM
 
