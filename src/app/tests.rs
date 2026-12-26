@@ -873,11 +873,18 @@ fn bars_fit_the_side_panel() {
     h.step();
     h.step();
     let right = rect(&h, "▾").right();
-    assert!((210.0..250.0).contains(&right), "{right}");
-    for label in ["File", "Go", "Up"] {
-        assert!(rect(&h, label).right() < 250.0, "{label}");
+    assert!((120.0..160.0).contains(&right), "{right}");
+    for label in ["File", "Up"] {
+        assert!(rect(&h, label).right() < 160.0, "{label}");
     }
-    assert!(h.get_by_label_contains(" / 6").rect().right() < 250.0);
+    let fit = h.get_by_role(egui::accesskit::Role::ComboBox).rect();
+    assert!(fit.left() > 40.0 && fit.right() < 160.0, "{fit:?}");
+    assert!(h.get_by_label_contains(" / 6").rect().right() < 160.0);
+    // Menus that are cut off still open with their key.
+    press(&mut h, Key::G);
+    h.step();
+    assert_eq!(open_menu(&h), Some(Menu::Go));
+    h.get_by_label("Up to parent folder");
 }
 
 #[test]

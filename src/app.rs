@@ -224,8 +224,6 @@ impl Default for Settings {
     }
 }
 
-/// Room the zoom / fit box needs next to the menus.
-const FIT_WIDTH: f32 = 112.0;
 const SETTINGS_KEY: &str = "settings";
 /// How many recent directories the path bar dropdown remembers.
 const RECENT_DIRS: usize = 15;
@@ -1991,22 +1989,21 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        // The fit mode is next to the menus, or below them in a narrow panel.
-        let fits = ui
-            .horizontal(|ui| {
-                self.menus(ui, true);
-                let fits = ui.available_width() >= FIT_WIDTH;
-                if fits {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.fit_box(ui);
-                    });
-                }
-                fits
-            })
-            .inner;
-        if !fits {
-            self.fit_box(ui);
-        }
+        // In a narrow panel the menus are cut off, not the fit mode. Their
+        // keys still open them.
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.fit_box(ui);
+                let rect = ui.available_rect_before_wrap();
+                let mut menus = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                menus.shrink_clip_rect(rect);
+                self.menus(&mut menus, true);
+            });
+        });
         ui.horizontal(|ui| {
             if ui.button("Up").on_hover_text(hint(Cmd::Parent)).clicked() {
                 self.run(ui.ctx(), Cmd::Parent);
@@ -2433,8 +2430,7 @@ impl App {
             egui::Panel::left("side")
                 .resizable(true)
                 .default_size(380.0)
-                // The menus need this much.
-                .size_range(250.0..=2000.0)
+                .size_range(160.0..=2000.0)
                 .show(ui, |ui| {
                     egui::Panel::top("toolbar").show(ui, |ui| {
                         ui.add_space(2.0);
