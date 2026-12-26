@@ -19,7 +19,7 @@ File operations: move to trash (freedesktop trash, restorable from file
 manager), delete permanently (with confirmation), and move to another folder
 (dialog with recent destinations, or drag thumbnails onto a folder in the
 tree). Folders can be renamed from the tree. Operations work on the selected files, or on the current file if nothing is
-selected. 
+selected or in fullscreen.
 
 On macOS, Ctrl in the key bindings below is Cmd (except Ctrl+Space), trashed files go to the
 Finder trash (undo with Cmd+Z, but not "Put Back" in Finder), and thumbnails
@@ -60,7 +60,7 @@ commands also have a direct key.
 | `S` `Z` | | descending |
 | `G` `U` | `Alt+Up` | up to parent folder |
 | `G` `R` | | recent folders (those that contained images; also ▾ next to the path) |
-| `G` `L` | `Ctrl+L` | location: type a path |
+| `G` `L` | `Ctrl+L` | location: type a path (`~` is your home folder) |
 
 | Key | Action |
 | --- | --- |
@@ -79,7 +79,7 @@ commands also have a direct key.
 | Shift+arrows / PgUp / PgDn / Home / End | extend the selection from the anchor |
 | Ctrl+arrows | move without changing the selection |
 | `Ctrl+Space` | select / unselect the current file |
-| `Esc` | close the menu, clear the selection, or leave fullscreen |
+| `Esc` | close the menu, leave fullscreen, or clear the selection |
 | Drag thumbnails onto a tree folder | move there |
 | Right-click in grid | Edit menu |
 

@@ -134,6 +134,8 @@ pub struct App {
     path_edit: String,
     /// Focus the path field in the next frame that shows the toolbar.
     focus_path: bool,
+    /// Why the typed path could not be opened; shown below the field.
+    path_error: Option<String>,
     recursive: bool,
     show_hidden: bool,
     selected: usize,
@@ -315,6 +317,7 @@ impl App {
             dir: dir.clone(),
             path_edit: String::new(),
             focus_path: false,
+            path_error: None,
             recursive: settings.recursive,
             show_hidden: settings.show_hidden,
             selected: 0,
@@ -386,6 +389,7 @@ impl App {
         // Without a trailing slash.
         let dir: PathBuf = dir.components().collect();
         self.path_edit = dir.display().to_string();
+        self.path_error = None;
         self.tree.reveal(&dir);
         self.dir = dir;
         self.listing = Arc::new(Listing::empty(self.dir.clone()));
@@ -492,12 +496,18 @@ impl App {
         }
     }
 
+    /// How many marked files the file commands act on; 0 means the current
+    /// image. Fullscreen hides the marks, so there it is always 0.
+    fn target_marks(&self) -> usize {
+        if self.fullscreen { 0 } else { self.marks.len() }
+    }
+
     /// Files an operation applies to: the marked ones, else the current one.
     fn targets(&self) -> Vec<(usize, PathBuf)> {
         if self.listing.is_empty() {
             return vec![];
         }
-        if self.marks.is_empty() {
+        if self.target_marks() == 0 {
             vec![(self.selected, self.listing.path(self.selected))]
         } else {
             self.marks
@@ -743,7 +753,7 @@ impl App {
     }
 
     fn open_with_dialog(&mut self) {
-        if self.marks.len() > openwith::MAX_FILES {
+        if self.target_marks() > openwith::MAX_FILES {
             self.dialog = Dialog::OpenWithTooMany;
             return;
         }
@@ -973,7 +983,8 @@ impl App {
         }
     }
 
-    /// Resolve the text typed into the move dialog to an absolute path.
+    /// Resolve the text typed into the path field or the move dialog to an
+    /// absolute path.
     fn resolve_target(&self, text: &str) -> PathBuf {
         let t = text.trim();
         let p = if t == "~" {
@@ -1598,8 +1609,8 @@ impl App {
 
     /// The menu text, with the number of files if several are selected.
     fn command_label(&self, c: &commands::Command) -> String {
-        if self.marks.len() > 1 {
-            let n = fmt_n(self.marks.len());
+        if self.target_marks() > 1 {
+            let n = fmt_n(self.target_marks());
             match c.cmd {
                 Cmd::OpenWith => return format!("Open {n} files with…"),
                 Cmd::MoveTo => return format!("Move {n} files to folder…"),
@@ -1708,10 +1719,10 @@ impl App {
             }
             Cmd::SelectAll => self.marks.select_all(self.listing.len()),
             Cmd::Escape => {
-                if !self.marks.is_empty() {
-                    self.marks.clear();
-                } else {
+                if self.fullscreen {
                     self.leave_fullscreen(ctx);
+                } else {
+                    self.marks.clear();
                 }
             }
             Cmd::Help => self.dialog = Dialog::Help,
@@ -2023,6 +2034,11 @@ impl App {
             let te = egui::TextEdit::singleline(&mut self.path_edit)
                 .hint_text("Folder or image path")
                 .desired_width(ui.available_width() - 32.0)
+                .text_color_opt(
+                    self.path_error
+                        .as_ref()
+                        .map(|_| ui.visuals().error_fg_color),
+                )
                 .show(ui);
             let r = te.response;
             if std::mem::take(&mut self.focus_path) {
@@ -2036,13 +2052,17 @@ impl App {
                     )));
                 state.store(ui.ctx(), r.id);
             }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                let p = PathBuf::from(self.path_edit.trim());
-                if p.is_dir() {
-                    self.navigate(p, None);
-                } else if p.is_file() {
-                    let d = p.parent().unwrap_or(Path::new("/")).to_path_buf();
-                    self.navigate(d, Some(p));
+            if r.changed() {
+                self.path_error = None;
+            }
+            if r.lost_focus() {
+                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                    self.open_typed_path();
+                    if self.path_error.is_some() {
+                        r.request_focus();
+                    }
+                } else if self.path_error.take().is_some() {
+                    self.path_edit = self.dir.display().to_string();
                 }
             }
             // Recent directories: a ▾ button whose list drops down below the
@@ -2099,6 +2119,31 @@ impl App {
                 }
             }
         });
+        if let Some(e) = &self.path_error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+    }
+
+    /// Go to the folder or image typed into the path field.
+    fn open_typed_path(&mut self) {
+        if self.path_edit.trim().is_empty() {
+            self.path_edit = self.dir.display().to_string();
+            return;
+        }
+        let p = self.resolve_target(&self.path_edit);
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_dir() => self.navigate(p, None),
+            Ok(_) => {
+                let d = p.parent().unwrap_or(Path::new("/")).to_path_buf();
+                self.navigate(d, Some(p));
+            }
+            Err(e) => {
+                self.path_error = Some(match e.kind() {
+                    std::io::ErrorKind::NotFound => "No such file or folder".to_string(),
+                    _ => format!("Cannot open: {e}"),
+                });
+            }
+        }
     }
 
     /// Zoom / fit: shows the current state, also lets you pick one.
