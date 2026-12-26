@@ -590,6 +590,7 @@ impl ViewerState {
         hovered: bool,
         out: &mut ViewerOut,
     ) -> Vec<usize> {
+        self.zoom_request = None; // only in single mode
         let n = listing.len();
         if self.anchor >= n {
             self.anchor = sel.min(n - 1);

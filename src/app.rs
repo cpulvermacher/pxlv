@@ -2327,8 +2327,44 @@ impl App {
         ui.put(text, egui::Label::new(galley).selectable(false));
     }
 
-    /// Running operation or last message, then a line about the folder.
-    fn status(&mut self, ui: &mut egui::Ui) {
+    /// The last message, for a while (shorter in fullscreen, over the image).
+    fn current_message(&self) -> Option<&Message> {
+        self.message.as_ref().filter(|m| {
+            let ttl = match (m.error, self.fullscreen) {
+                (true, false) => 30,
+                (true, true) => 10,
+                (false, false) => 8,
+                (false, true) => 3,
+            };
+            m.at.elapsed() < Duration::from_secs(ttl)
+        })
+    }
+
+    /// In fullscreen, which has no status bar: running operation or last
+    /// message at the top of the image.
+    fn message_overlay(&self, ui: &egui::Ui, area: egui::Rect) {
+        if self.op.is_none() && self.current_message().is_none() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("messages"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(area.center_top() + egui::vec2(0.0, 10.0))
+            .show(ui.ctx(), |ui| {
+                *ui.visuals_mut() = egui::Visuals::dark();
+                egui::Frame::new()
+                    .fill(egui::Color32::from_black_alpha(200))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width((area.width() - 40.0).clamp(50.0, 700.0));
+                        self.messages(ui);
+                    });
+            });
+    }
+
+    /// Running operation or last message.
+    fn messages(&self, ui: &mut egui::Ui) {
         if let Some(job) = &self.op {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -2343,27 +2379,29 @@ impl App {
                 }
             });
             ui.ctx().request_repaint_after(Duration::from_millis(100));
-        } else if let Some(m) = &self.message {
-            let ttl = if m.error { 30 } else { 8 };
-            if m.at.elapsed() < Duration::from_secs(ttl) {
-                let mut rt = egui::RichText::new(&m.text);
-                if m.error {
-                    rt = rt.color(ui.visuals().warn_fg_color);
-                }
-                let r = ui.add(egui::Label::new(rt).wrap());
-                if !m.details.is_empty() {
-                    r.on_hover_ui(|ui| {
-                        for d in m.details.iter().take(30) {
-                            ui.label(d);
-                        }
-                        if m.details.len() > 30 {
-                            ui.label(format!("… and {} more", m.details.len() - 30));
-                        }
-                    });
-                }
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else if let Some(m) = self.current_message() {
+            let mut rt = egui::RichText::new(&m.text);
+            if m.error {
+                rt = rt.color(ui.visuals().warn_fg_color);
             }
+            let r = ui.add(egui::Label::new(rt).wrap());
+            if !m.details.is_empty() {
+                r.on_hover_ui(|ui| {
+                    for d in m.details.iter().take(30) {
+                        ui.label(d);
+                    }
+                    if m.details.len() > 30 {
+                        ui.label(format!("… and {} more", m.details.len() - 30));
+                    }
+                });
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
+    }
+
+    /// Messages, then a line about the folder.
+    fn status(&mut self, ui: &mut egui::Ui) {
+        self.messages(ui);
         ui.horizontal(|ui| {
             if let Some(job) = &self.scan {
                 ui.spinner();
@@ -2689,6 +2727,9 @@ impl App {
             wanted = out.wanted;
             if self.info {
                 self.info_overlay(ui, area);
+            }
+            if self.fullscreen {
+                self.message_overlay(ui, area);
             }
         });
 
