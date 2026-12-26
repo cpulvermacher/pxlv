@@ -2266,10 +2266,8 @@ impl App {
                         self.viewer.set_fit_mode(m);
                     }
                 }
-                let single = self.viewer.mode == Mode::Single;
                 if ui
-                    .add_enabled(
-                        single,
+                    .add(
                         egui::Button::selectable(false, "100 %")
                             .shortcut_text(key(Cmd::ZoomActual)),
                     )

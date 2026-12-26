@@ -64,7 +64,7 @@ pub fn grid_ui(
     // --- input: wheel scrolling
     if resp.hovered() || ui.rect_contains_pointer(full) {
         // One mouse-wheel notch scrolls one row.
-        let d = wheel_delta(ui, cell.y);
+        let d = wheel_delta(ui, cell.y).y;
         if d != 0.0 {
             st.top_row -= d as f64 / cell.y as f64;
         }
@@ -256,13 +256,13 @@ fn snap(p: Pos2, ppp: f32) -> Pos2 {
     pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp)
 }
 
-/// Vertical scroll delta (points, positive = up) for this frame, smoothed by
+/// Scroll delta (points, positive = up / left) for this frame, smoothed by
 /// egui, sped up so that one mouse-wheel notch scrolls `notch_pt` points
 /// instead of egui's default. Touchpad scrolling gets the same speed-up.
-pub fn wheel_delta(ui: &Ui, notch_pt: f32) -> f32 {
+pub fn wheel_delta(ui: &Ui, notch_pt: f32) -> Vec2 {
     let line = ui
         .ctx()
         .options(|o| o.input_options.line_scroll_speed)
         .max(1.0);
-    ui.input(|i| i.smooth_scroll_delta.y) * notch_pt / line
+    ui.input(|i| i.smooth_scroll_delta) * notch_pt / line
 }

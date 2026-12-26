@@ -1012,6 +1012,97 @@ fn fullscreen_acts_on_the_image_shown() {
     assert!(h.state().marks.is_empty());
 }
 
+/// Stream mode with images `a` to `e` (2000 x 1500) loaded.
+fn large_stream(f: &Fixture) -> Harness<'static, App> {
+    for n in ["a", "b", "c", "d", "e"] {
+        write_jpeg(&f.dir().join(format!("{n}.jpg")), 2000, 1500);
+    }
+    let settings = Settings {
+        stream: true,
+        ..Default::default()
+    };
+    let mut h = f.harness(f.dir(), settings);
+    wait(&mut h, "images", |a| {
+        ["a.jpg", "b.jpg", "c.jpg"]
+            .iter()
+            .all(|n| loaded(a, n).is_some())
+    });
+    h
+}
+
+#[test]
+fn zoom_keys_in_stream_mode() {
+    let f = Fixture::new("stream-zoom");
+    let mut h = large_stream(&f);
+    press(&mut h, Key::ArrowRight);
+    h.step();
+    assert_eq!(selected_name(h.state()), "b.jpg");
+    press(&mut h, Key::Num1);
+    assert_eq!(h.state().viewer.manual_zoom_pct(), Some(100.0));
+    wait(&mut h, "full resolution", |a| {
+        loaded_width(a, "b.jpg") == 2000 && loaded_width(a, "c.jpg") == 2000
+    });
+    // Taller than the view: Space pages through it.
+    let offset = h.state().viewer.offset;
+    press(&mut h, Key::Space);
+    assert_eq!(selected_name(h.state()), "b.jpg");
+    assert!(h.state().viewer.offset > offset + 300.0);
+
+    // The current image stays the same, however small.
+    for _ in 0..12 {
+        press(&mut h, Key::Minus);
+        assert_eq!(selected_name(h.state()), "b.jpg");
+    }
+    assert!(h.state().viewer.manual_zoom_pct().unwrap() < 10.0);
+    press(&mut h, Key::ArrowRight);
+    h.step();
+    assert_eq!(selected_name(h.state()), "c.jpg");
+    press(&mut h, Key::Space);
+    h.step();
+    assert_eq!(selected_name(h.state()), "d.jpg");
+
+    // Single mode has the same zoom; `Z` goes back to the fit.
+    let zoom = h.state().viewer.zoom;
+    menu(&mut h, Key::V, Key::S);
+    assert_eq!(h.state().viewer.zoom, zoom);
+    menu(&mut h, Key::V, Key::S);
+    press(&mut h, Key::Z);
+    assert_eq!(h.state().viewer.zoom, None);
+}
+
+#[test]
+fn stream_zooms_at_the_cursor_and_pans() {
+    let f = Fixture::new("stream-pan");
+    let mut h = large_stream(&f);
+    press(&mut h, Key::Num1);
+    let pos = egui::pos2(1000.0, 500.0);
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    // Image position under the cursor (the harness has a margin of 8 points).
+    let y = |a: &App| (pos.y - 8.0 + a.viewer.offset) / a.viewer.zoom.unwrap();
+    let before = y(h.state());
+    let pan = h.state().viewer.pan.x;
+    h.event(egui::Event::Zoom(1.5));
+    h.step();
+    assert_eq!(h.state().viewer.manual_zoom_pct(), Some(150.0));
+    let after = y(h.state());
+    assert!((after - before).abs() < 1.0, "{before} {after}");
+    assert!(
+        h.state().viewer.pan.x < pan,
+        "cursor is right of the centre"
+    );
+
+    let (offset, pan) = (h.state().viewer.offset, h.state().viewer.pan.x);
+    h.drag_at(pos);
+    h.step();
+    h.event(egui::Event::PointerMoved(pos + egui::vec2(50.0, -80.0)));
+    h.step();
+    h.drop_at(pos + egui::vec2(50.0, -80.0));
+    h.step();
+    assert!((h.state().viewer.offset - offset - 80.0).abs() < 1.0);
+    assert!((h.state().viewer.pan.x - pan - 50.0).abs() < 1.0);
+}
+
 #[test]
 fn path_field_errors_and_home() {
     let f = Fixture::new("path-field");

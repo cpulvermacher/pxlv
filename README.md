@@ -66,14 +66,14 @@ commands also have a direct key.
 | --- | --- |
 | Right / Space / F2 | next image |
 | Left / Backspace / F1 | previous image |
-| Click / right-click on the image | next / previous image (single mode; drag to pan) |
+| Click / right-click on the image | next / previous image (single mode) |
 | Up / Down, PgUp / PgDn | move by grid row / page (single mode) |
 | Home / End | first / last image |
 | Mouse wheel over image | next / previous (single mode), scroll (stream) |
 | `Z` | fit to window (never above 100 %); press again to also enlarge small images, again to go back |
 | `1` | 100 % |
 | `W` | fit to width; wheel / Space scroll through tall images before moving to the next |
-| `+`, `=` | zoom in (also Ctrl+wheel, touchpad pinch; drag to pan) |
+| `+`, `=` | zoom in, also in stream mode (or Ctrl+wheel, touchpad pinch; drag to pan) |
 | `-` | zoom out |
 | Ctrl+click, Shift+click | select multiple files / a range |
 | Shift+arrows / PgUp / PgDn / Home / End | extend the selection from the anchor |

@@ -1,7 +1,7 @@
 //! Main image area: either a single image (fit / zoom / pan) or a vertical
 //! stream of images that you scroll through, advancing image by image.
 
-use egui::{Align2, Color32, Event, FontId, Rect, Sense, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Color32, Event, FontId, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use crate::decode::Target;
 use crate::scan::Listing;
@@ -17,6 +17,7 @@ pub struct ViewerState {
     pub mode: Mode,
     /// `None` = fit to window; `Some(z)` = physical pixels per image pixel.
     pub zoom: Option<f32>,
+    /// Offset of the image from the centre of the view (stream: only `x`).
     pub pan: Vec2,
     /// Scale images to the full view width instead of fitting them in the
     /// view (both modes). Tall images are then scrolled through.
@@ -42,7 +43,7 @@ pub struct ViewerState {
     pub pending_scroll: f32,
     pub zoom_request: Option<ZoomReq>,
     /// Touchpad pinch this frame: scale factor and finger position (points).
-    pub pinch: Option<(f32, Option<egui::Pos2>)>,
+    pub pinch: Option<(f32, Option<Pos2>)>,
     wheel_acc: f32,
     last_selected: Option<usize>,
     /// Single: where to put a tall image when it is (re)shown.
@@ -50,6 +51,9 @@ pub struct ViewerState {
     /// Stream: anchor index and its height when last laid out, to keep the
     /// position when item heights change (fit-width toggle, resize).
     anchor_h: Option<(usize, f32)>,
+    /// Stream: image that was selected or stepped to. It stays the current one
+    /// until the stream is scrolled, however small it is.
+    pinned: Option<usize>,
     /// Size images are needed at, and since when (seconds).
     target: Option<(Target, f64)>,
     /// Current image (key) if it is decoded, and since when it is shown.
@@ -92,6 +96,20 @@ pub enum ZoomReq {
     Out,
 }
 
+impl ZoomReq {
+    fn apply(self, z: f32) -> f32 {
+        match self {
+            ZoomReq::Actual => 1.0,
+            ZoomReq::In => clamp_zoom(z * 1.25),
+            ZoomReq::Out => clamp_zoom(z / 1.25),
+        }
+    }
+}
+
+fn clamp_zoom(z: f32) -> f32 {
+    z.clamp(0.01, 64.0)
+}
+
 pub struct ViewerOut {
     /// Viewer moved the current image (wheel or click / right click in single
     /// mode, scroll in stream).
@@ -108,6 +126,8 @@ const COMPLETE_AFTER: f64 = 0.5;
 const STEADY_AFTER: f64 = 0.2;
 /// Stream: points scrolled per mouse-wheel notch (egui's default is 40).
 const STREAM_NOTCH: f32 = 120.0;
+/// Stream: the image at this fraction of the view height is the current one.
+const PROBE: f32 = 1.0 / 3.0;
 
 impl Default for ViewerState {
     fn default() -> Self {
@@ -129,6 +149,7 @@ impl Default for ViewerState {
             wheel_acc: 0.0,
             last_selected: None,
             anchor_h: None,
+            pinned: None,
             target: None,
             shown: None,
             align: Some(Edge::Top),
@@ -165,14 +186,13 @@ impl ViewerState {
         self.pan = Vec2::ZERO;
         self.align = Some(Edge::Top);
         self.last_selected = Some(i);
+        self.pinned = Some(i);
     }
 
-    /// Toggle fit-to-width (`W`). In single mode this also drops any manual
-    /// zoom so the new fit applies right away.
-    /// `Z`: from a manual zoom (single mode), back to the automatic fit;
+    /// `Z`: from a manual zoom, back to the automatic fit;
     /// otherwise toggle whether the automatic fit enlarges small images.
     pub fn toggle_fit(&mut self) {
-        if self.mode == Mode::Single && self.zoom.is_some() {
+        if self.zoom.is_some() {
             self.zoom = None;
             self.fit_upscale = false;
         } else {
@@ -202,12 +222,9 @@ impl ViewerState {
         self.align = Some(Edge::Top);
     }
 
-    /// Manual zoom in percent (single mode only), `None` when fitting.
+    /// Manual zoom in percent, `None` when fitting.
     pub fn manual_zoom_pct(&self) -> Option<f32> {
-        (self.mode == Mode::Single)
-            .then_some(self.zoom)
-            .flatten()
-            .map(|z| z * 100.0)
+        self.zoom.map(|z| z * 100.0)
     }
 
     /// Largest automatic-fit scale: 100 % unless `fit_upscale`.
@@ -215,6 +232,7 @@ impl ViewerState {
         if self.fit_upscale { f32::INFINITY } else { 1.0 }
     }
 
+    /// `W`. Also drops any manual zoom so the new fit applies right away.
     pub fn toggle_fit_width(&mut self) {
         self.fit_width = !self.fit_width;
         self.zoom = None;
@@ -222,8 +240,23 @@ impl ViewerState {
         self.align = Some(Edge::Top);
     }
 
-    fn stream_item_size(&self, d: Option<Vec2>, view: Vec2, ppp: f32) -> Vec2 {
-        let Some(d) = d else {
+    /// Size (points) of image `i` in the stream.
+    fn stream_item_size(
+        &self,
+        listing: &Listing,
+        i: usize,
+        full: &FullStore,
+        thumbs: &ThumbStore,
+        view: Vec2,
+        ppp: f32,
+    ) -> Vec2 {
+        if let Some(z) = self.zoom
+            && let Some(d) = full_dims(listing, i, full)
+        {
+            return d * z / ppp;
+        }
+        // Not loaded yet: the fitted size, also when zoomed.
+        let Some(d) = dims(listing, i, full, thumbs) else {
             return if self.fit_width {
                 vec2(view.x, view.x * 0.66)
             } else {
@@ -279,9 +312,9 @@ impl ViewerState {
             Mode::Single => self.single(
                 ui, &resp, rect, listing, sel, full, thumbs, ppp, hovered, &mut out,
             ),
-            Mode::Stream => {
-                self.stream(ui, rect, listing, sel, full, thumbs, ppp, hovered, &mut out)
-            }
+            Mode::Stream => self.stream(
+                ui, &resp, rect, listing, sel, full, thumbs, ppp, hovered, &mut out,
+            ),
         };
         out.wanted = Some(self.full_request(ui, order, listing, full, rect.size() * ppp, ppp));
         // Single mode: a click (not a drag) advances to the next image, a
@@ -313,10 +346,10 @@ impl ViewerState {
         ppp: f32,
     ) -> FullRequest {
         let target = match (self.mode, self.zoom) {
-            (Mode::Single, Some(z)) => Target::Scale(z),
+            (_, Some(z)) => Target::Scale(z),
             _ if self.fit_width => Target::Fit(view.x, f32::INFINITY),
             (Mode::Single, None) => Target::Fit(view.x, view.y),
-            (Mode::Stream, _) => Target::Fit(view.x, view.y - GAP * ppp),
+            (Mode::Stream, None) => Target::Fit(view.x, view.y - GAP * ppp),
         };
         let now = ui.input(|i| i.time);
         // Whether `delay` has passed; makes sure there is a frame when it has.
@@ -384,7 +417,7 @@ impl ViewerState {
 
         // Plain wheel: previous/next image (or scroll a tall fit-width image).
         // Ctrl+wheel / pinch: zoom.
-        let (zoom_delta, wheel) = ui.input(|i| {
+        let wheel = ui.input(|i| {
             let mut w = 0.0;
             for e in &i.events {
                 if let Event::MouseWheel {
@@ -403,7 +436,7 @@ impl ViewerState {
                     };
                 }
             }
-            (i.zoom_delta(), w)
+            w
         });
         let wheel = if hovered { wheel } else { 0.0 };
         let step = i64::from(std::mem::take(&mut self.pending_step));
@@ -440,32 +473,13 @@ impl ViewerState {
         };
         let mut z = self.zoom.unwrap_or(fit);
         if let Some(req) = self.zoom_request.take() {
-            match req {
-                ZoomReq::Actual => {
-                    self.zoom = Some(1.0);
-                    z = 1.0;
-                }
-                ZoomReq::In => {
-                    z *= 1.25;
-                    self.zoom = Some(z);
-                }
-                ZoomReq::Out => {
-                    z /= 1.25;
-                    self.zoom = Some(z);
-                }
-            }
+            z = req.apply(z);
+            self.zoom = Some(z);
         }
-        // Ctrl+wheel (egui's zoom_delta) and touchpad pinch, the latter only
-        // when the fingers are over the image area.
-        let hover = ui.input(|i| i.pointer.hover_pos());
-        let (pinch, pinch_pos) = match self.pinch.take() {
-            Some((f, p)) if p.or(hover).is_none_or(|p| view.contains(p)) => (f, p.or(hover)),
-            _ => (1.0, None),
-        };
-        let zoom_delta = if hovered { zoom_delta } else { 1.0 } * pinch;
+        let (zoom_delta, zoom_pos) = self.zoom_gesture(ui, view, hovered);
         if zoom_delta != 1.0 {
-            let nz = (z * zoom_delta).clamp(0.01, 64.0);
-            if let Some(p) = pinch_pos.or(hover) {
+            let nz = clamp_zoom(z * zoom_delta);
+            if let Some(p) = zoom_pos {
                 // Keep the point under the cursor (or fingers) fixed.
                 let c = view.center() + self.pan;
                 self.pan += (p - c) * (1.0 - nz / z);
@@ -534,6 +548,21 @@ impl ViewerState {
         wanted
     }
 
+    /// Ctrl+wheel (egui's `zoom_delta`) and touchpad pinch, the latter only
+    /// when the fingers are over the image area: factor and the point to keep
+    /// in place.
+    fn zoom_gesture(&mut self, ui: &Ui, view: Rect, hovered: bool) -> (f32, Option<Pos2>) {
+        let (delta, hover) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
+        let (pinch, pinch_pos) = match self.pinch.take() {
+            Some((f, p)) if p.or(hover).is_none_or(|p| view.contains(p)) => (f, p),
+            _ => (1.0, None),
+        };
+        (
+            if hovered { delta } else { 1.0 } * pinch,
+            pinch_pos.or(hover),
+        )
+    }
+
     /// Single mode, no preview: draw the previously shown image (fitted)
     /// while the selected one decodes. False if there is none any more.
     fn draw_held(&self, ui: &Ui, view: Rect, full: &mut FullStore, ppp: f32) -> bool {
@@ -576,11 +605,87 @@ impl ViewerState {
         }
     }
 
+    /// Horizontal offset of a stream image `w` wide: narrow ones stay centred.
+    fn stream_pan(&self, w: f32, view_w: f32) -> f32 {
+        let max = ((w - view_w) / 2.0).max(0.0);
+        self.pan.x.clamp(-max, max)
+    }
+
+    /// Zoom the stream (keys, Ctrl+wheel, pinch). The point under the cursor
+    /// stays in place; with keys, a point of the current image.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_zoom(
+        &mut self,
+        ui: &Ui,
+        view: Rect,
+        listing: &Listing,
+        sel: usize,
+        full: &FullStore,
+        thumbs: &ThumbStore,
+        ppp: f32,
+        hovered: bool,
+    ) {
+        let (factor, pos) = self.zoom_gesture(ui, view, hovered);
+        let gesture = factor != 1.0;
+        if self.zoom_request.is_none() && !gesture {
+            return;
+        }
+        let pos = pos.filter(|_| gesture).map(|p| p - view.min);
+        let vs = view.size();
+        let size = |this: &Self, i: usize| this.stream_item_size(listing, i, full, thumbs, vs, ppp);
+
+        // The image to zoom around; `top` is relative to the view.
+        let mut i = self.anchor;
+        let mut top = -self.offset;
+        let mut old = size(self, i);
+        loop {
+            let next = top + old.y + GAP;
+            let found = pos.map_or(i == sel, |p| p.y < next);
+            if found || i + 1 >= listing.len() || next >= vs.y {
+                break;
+            }
+            top = next;
+            i += 1;
+            old = size(self, i);
+        }
+        let p = pos.unwrap_or(vec2(vs.x / 2.0, (vs.y * PROBE).clamp(top, top + old.y)));
+
+        let z = self
+            .zoom
+            .or_else(|| full_dims(listing, i, full).map(|d| old.x * ppp / d.x));
+        let z = match (self.zoom_request, z) {
+            (Some(ZoomReq::Actual), _) => 1.0,
+            (Some(req), Some(z)) => req.apply(z),
+            (None, Some(z)) => z,
+            // Scale not known yet: a key press waits until it is.
+            (_, None) => return,
+        };
+        self.zoom_request = None;
+        self.zoom = Some(clamp_zoom(z * factor));
+        if gesture {
+            self.pinned = None;
+        }
+
+        let new = size(self, i);
+        let y = p.y - top;
+        let y = if y <= old.y {
+            y * new.y / old.y
+        } else {
+            y - old.y + new.y // in the gap below
+        };
+        self.anchor = i;
+        self.offset = y - p.y;
+        self.anchor_h = None;
+        let pan = self.stream_pan(old.x, vs.x);
+        self.pan.x = pan + (p.x - vs.x / 2.0 - pan) * (1.0 - new.x / old.x);
+    }
+
     /// Returns the images to load, most important first.
     #[allow(clippy::too_many_arguments)]
     fn stream(
         &mut self,
         ui: &mut Ui,
+        resp: &egui::Response,
         view: Rect,
         listing: &Listing,
         sel: usize,
@@ -596,10 +701,7 @@ impl ViewerState {
             self.offset = 0.0;
         }
         let vs = view.size();
-        let h = |this: &Self, i: usize| {
-            this.stream_item_size(dims(listing, i, full, thumbs), vs, ppp)
-                .y
-        };
+        let h = |this: &Self, i: usize| this.stream_item_size(listing, i, full, thumbs, vs, ppp).y;
 
         // Item heights changed (fit-width toggled, view resized): keep the
         // same relative position within the anchor image.
@@ -609,12 +711,25 @@ impl ViewerState {
         {
             self.offset *= h(self, self.anchor) / old;
         }
+        if self.pinned != Some(sel) {
+            self.pinned = None;
+        }
+        self.stream_zoom(ui, view, listing, sel, full, thumbs, ppp, hovered);
 
         // Scrolling.
         let mut dy = self.pending_scroll;
         self.pending_scroll = 0.0;
         if hovered {
-            dy -= crate::grid::wheel_delta(ui, STREAM_NOTCH);
+            let wheel = crate::grid::wheel_delta(ui, STREAM_NOTCH);
+            dy -= wheel.y;
+            self.pan.x += wheel.x;
+        }
+        if resp.dragged() {
+            dy -= resp.drag_delta().y;
+            self.pan.x += resp.drag_delta().x;
+        }
+        if dy != 0.0 {
+            self.pinned = None;
         }
         self.offset += dy;
         // Image-by-image stepping (Space / PageDown etc.).
@@ -640,6 +755,9 @@ impl ViewerState {
             }
             std::cmp::Ordering::Equal => {}
         }
+        if step != 0 {
+            self.pinned = Some(self.anchor);
+        }
         // Normalize anchor/offset.
         loop {
             let ha = h(self, self.anchor) + GAP;
@@ -663,15 +781,13 @@ impl ViewerState {
         self.anchor_h = Some((self.anchor, h(self, self.anchor)));
 
         // Layout: anchor downwards, then upwards.
+        let center = |w: f32| view.center().x + self.stream_pan(w, vs.x);
         let mut items: Vec<(usize, Rect)> = Vec::new();
         let mut y = view.top() - self.offset;
         let mut i = self.anchor;
         while i < n && y < view.bottom() {
-            let s = self.stream_item_size(dims(listing, i, full, thumbs), vs, ppp);
-            items.push((
-                i,
-                Rect::from_min_size(pos2(view.center().x - s.x / 2.0, y), s),
-            ));
+            let s = self.stream_item_size(listing, i, full, thumbs, vs, ppp);
+            items.push((i, Rect::from_min_size(pos2(center(s.x) - s.x / 2.0, y), s)));
             y += s.y + GAP;
             i += 1;
         }
@@ -680,13 +796,12 @@ impl ViewerState {
         let mut i = self.anchor;
         while i > 0 && y > view.top() {
             i -= 1;
-            let s = self.stream_item_size(dims(listing, i, full, thumbs), vs, ppp);
+            let s = self.stream_item_size(listing, i, full, thumbs, vs, ppp);
             y -= s.y + GAP;
-            items.push((
-                i,
-                Rect::from_min_size(pos2(view.center().x - s.x / 2.0, y), s),
-            ));
+            items.push((i, Rect::from_min_size(pos2(center(s.x) - s.x / 2.0, y), s)));
         }
+        let widest = items.iter().map(|(_, r)| r.width()).fold(0.0, f32::max);
+        self.pan.x = self.stream_pan(widest, vs.x);
         for &(i, r) in &items {
             let r = Rect::from_min_size(
                 pos2((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp),
@@ -695,13 +810,19 @@ impl ViewerState {
             draw_item(ui, r, listing, i, full, thumbs, ppp, self.preview);
         }
 
-        // Current image: the one covering the top third of the view.
-        let probe = view.top() + vs.y / 3.0;
-        let cur = items
-            .iter()
-            .filter(|(_, r)| r.top() <= probe)
-            .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
-            .map_or(self.anchor, |&(i, _)| i);
+        // Current image: the pinned one, else the one a third down the view.
+        let probe = view.top() + vs.y * PROBE;
+        let cur = self
+            .pinned
+            .filter(|&p| items.iter().any(|&(i, _)| i == p))
+            .or_else(|| {
+                items
+                    .iter()
+                    .filter(|(_, r)| r.top() <= probe)
+                    .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+                    .map(|&(i, _)| i)
+            })
+            .unwrap_or(self.anchor);
         if cur != sel {
             out.select = Some(cur);
         }
