@@ -4,6 +4,7 @@
 - Menus also open with Alt + the underlined letter
 - Tab completion of folder names in the move and copy dialogs
 - "Hidden files" is no longer shown in the status bar
+- Folders with huge or broken image files use much less memory; files over 512 MiB are not opened
 
 ## [0.19.1]
 - Path field: Tab completion, `~`, and mistyped paths turn red

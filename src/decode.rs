@@ -4,13 +4,14 @@
 //! through the `image` crate (WebP via image-webp, AVIF via dav1d, PNG, GIF,
 //! BMP, TIFF).
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 use std::time::Duration;
 
 use fast_image_resize as fr;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
+use parking_lot::Mutex;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
@@ -150,6 +151,16 @@ fn jpeg_orientation(data: &[u8]) -> Orientation {
 /// a tiny file can claim to be 65535 x 65535.
 const MAX_PIXELS: usize = 128 << 20;
 
+/// Progressive JPEGs need about 6 bytes per pixel, at any scale.
+const MAX_PROGRESSIVE_PIXELS: usize = 2 * MAX_PIXELS;
+
+/// Larger files are not read.
+const MAX_FILE_BYTES: u64 = 512 << 20;
+
+/// Thumbnails of images with more pixels are made one at a time.
+const BIG_IMAGE_PIXELS: usize = 32 << 20;
+static BIG_IMAGE: Mutex<()> = Mutex::new(());
+
 /// Progressive JPEGs with more scans than this are rejected (a CPU-exhaustion
 /// vector).
 const JPEG_SCAN_LIMIT: usize = 500;
@@ -184,6 +195,9 @@ fn decode_jpeg_scaled(
     let mut d = JpegDecoder::new_with_options(ZCursor::new(data), options);
     d.decode_headers().map_err(|e| e.to_string())?;
     let (w, h) = d.dimensions().ok_or("no jpeg dimensions")?;
+    if w * h > MAX_PROGRESSIVE_PIXELS && d.info().is_some_and(|i| i.sof.is_progressive()) {
+        return Err(format!("image too large ({w} x {h}, progressive)"));
+    }
     let denom = jpeg_scale(w, h, min_size(w as u32, h as u32))
         .ok_or_else(|| format!("image too large ({w} x {h})"))?;
     let scale = match denom {
@@ -290,8 +304,20 @@ fn resize(img: RgbaImage, nw: u32, nh: u32) -> Result<RgbaImage> {
     RgbaImage::from_raw(nw, nh, dst.into_vec()).ok_or_else(|| "resize failed".to_string())
 }
 
+/// Whether decoding takes a lot of memory. Not for JPEG (scaled while
+/// decoding) and AVIF (dimensions are only known after decoding).
+fn is_big(data: &[u8]) -> bool {
+    ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()
+        .filter(|r| !matches!(r.format(), Some(ImageFormat::Jpeg | ImageFormat::Avif)))
+        .and_then(|r| r.into_dimensions().ok())
+        .is_some_and(|(w, h)| w as usize * h as usize > BIG_IMAGE_PIXELS)
+}
+
 /// Decode an image to fit within `size` x `size` (for thumbnails).
 pub fn decode_thumbnail(data: &[u8], size: u32) -> Result<Rgba> {
+    let _one_at_a_time = is_big(data).then(|| BIG_IMAGE.lock());
     // JPEG: decode at the smallest DCT scale that is still large enough, then
     // let fit_within do a high-quality final resize.
     let (img, _) = decode_oriented(data, Target::Fit(size as f32, size as f32))?;
@@ -328,7 +354,18 @@ pub fn decode_view(data: &[u8], max_dim: u32, target: Target) -> Result<Decoded>
 }
 
 pub fn read_file(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    let read = || {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > MAX_FILE_BYTES {
+            return Err(io::Error::other("file too large"));
+        }
+        // No more than `len`: files in /proc claim to be empty but can be endless.
+        let mut data = Vec::with_capacity(len as usize);
+        file.take(len).read_to_end(&mut data)?;
+        Ok(data)
+    };
+    read().map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -386,6 +423,30 @@ mod tests {
         bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
         bmp.extend_from_slice(&[0; 24]); // compression .. important colors
         let e = decode_view(&bmp, 16384, Target::Full).err().unwrap();
+        assert!(e.contains("too large"), "{e}");
+    }
+
+    #[test]
+    fn rejects_huge_files() {
+        let path = std::env::temp_dir().join(format!("pxlv-huge-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap(); // sparse
+        let result = read_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.unwrap_err().contains("too large"));
+        // Reports a size of 0, but contains about 256 GiB.
+        #[cfg(target_os = "linux")]
+        assert_eq!(read_file(Path::new("/proc/self/pagemap")).unwrap(), b"");
+    }
+
+    #[test]
+    fn rejects_huge_progressive_jpeg() {
+        let img = RgbaImage::from_pixel(64, 64, image::Rgba([90, 90, 90, 255]));
+        let mut jpeg = encode(&img, image::ImageFormat::Jpeg);
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        jpeg[sof + 1] = 0xC2;
+        jpeg[sof + 5..sof + 9].fill(0xFF); // 65535 x 65535
+        let e = decode_thumbnail(&jpeg, 128).err().unwrap();
         assert!(e.contains("too large"), "{e}");
     }
 
