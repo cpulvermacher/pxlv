@@ -2,6 +2,7 @@
 
 ## [0.19.2]
 - Menus also open with Alt + the underlined letter
+- Messages and errors of file operations are also shown in fullscreen
 - Tab completion of folder names in the move and copy dialogs
 - "Hidden files" is no longer shown in the status bar
 - Folders with huge or broken image files use much less memory; files over 512 MiB are not opened
