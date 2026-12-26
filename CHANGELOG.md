@@ -4,7 +4,7 @@
 - Info overlay no longer repeats the position counter from the status bar
 - "Rename current folder" is no longer in the context menu of images; its key is now `E` `F` (was `E` `Shift+R`)
 - In fullscreen, file operations act on the image shown, not on a selection made before; Esc leaves fullscreen first and keeps the selection
-- Path field: `~` works, and paths that don't exist show an error
+- Path field: Tab completes folder names, `~` works, and paths that don't exist turn red
 
 ## [0.19.0]
 - Images use the full window height: menus, path and fit mode are above the folder tree, the status bar is below the thumbnails

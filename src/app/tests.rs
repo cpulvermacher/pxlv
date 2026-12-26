@@ -946,7 +946,7 @@ fn path_field_errors_and_home() {
         h.step();
     };
     enter(&mut h, "/no/such/folder");
-    h.get_by_label("No such file or folder");
+    assert!(h.state().path_error.is_some());
     assert_eq!(h.state().dir, f.dir());
     assert_eq!(h.state().path_edit, "/no/such/folder");
     // The field keeps the focus; editing removes the error.
@@ -954,11 +954,11 @@ fn path_field_errors_and_home() {
     h.step();
     h.step();
     assert_eq!(h.state().path_edit, "/no/such/folderx");
-    assert!(h.query_by_label("No such file or folder").is_none());
+    assert!(h.state().path_error.is_none());
     // Esc after an error brings back the current path.
     press(&mut h, Key::Enter);
     h.step();
-    h.get_by_label("No such file or folder");
+    assert!(h.state().path_error.is_some());
     press(&mut h, Key::Escape);
     h.step();
     assert_eq!(h.state().path_edit, f.dir().display().to_string());
@@ -968,6 +968,54 @@ fn path_field_errors_and_home() {
     assert_eq!(h.state().selected, 2);
     enter(&mut h, "~");
     assert_eq!(Some(h.state().dir.clone()), dirs::home_dir());
+}
+
+#[test]
+fn path_field_completes_folders() {
+    let f = Fixture::new("path-complete");
+    for d in ["alps/deep", "alpha", "beta", ".hidden"] {
+        std::fs::create_dir_all(f.dir().join(d)).unwrap();
+    }
+    let mut h = f.harness(f.dir(), Settings::default());
+    let listed = |h: &mut Harness<'_, App>| {
+        wait(h, "folder names", |a| {
+            a.path_dirs.as_ref().is_some_and(|d| !d.names.is_empty())
+        });
+        h.step();
+    };
+    let base = f.dir().display().to_string();
+    press_mod(&mut h, Modifiers::COMMAND, Key::L);
+    h.step();
+    h.step();
+    assert!(h.state().path_dirs.is_none()); // nothing typed yet
+    type_text(&mut h, &format!("{base}/al"));
+    h.step();
+    listed(&mut h);
+    h.get_by_label("alpha");
+    h.get_by_label("alps");
+    // Arrow keys pick another one.
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Tab);
+    assert_eq!(h.state().path_edit, format!("{base}/alps/"));
+    h.step();
+    listed(&mut h);
+    h.get_by_label("deep");
+    // Enter opens what was typed, not the suggestion...
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dir, f.dir().join("alps"));
+    // ...unless the arrow keys were used.
+    press_mod(&mut h, Modifiers::COMMAND, Key::L);
+    h.step();
+    h.step();
+    type_text(&mut h, &format!("{base}/"));
+    h.step();
+    listed(&mut h);
+    assert!(h.query_by_label(".hidden").is_none());
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Enter);
+    assert!(h.state().path_edit.ends_with('/'));
+    assert_ne!(h.state().path_edit, format!("{base}/"));
+    assert_eq!(h.state().dir, f.dir().join("alps"));
 }
 
 /// The toolbar and status bar stay within the side panel, also when it is

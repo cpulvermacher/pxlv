@@ -60,7 +60,7 @@ commands also have a direct key.
 | `S` `Z` | | descending |
 | `G` `U` | `Alt+Up` | up to parent folder |
 | `G` `R` | | recent folders (those that contained images; also ▾ next to the path) |
-| `G` `L` | `Ctrl+L` | location: type a path (`~` is your home folder) |
+| `G` `L` | `Ctrl+L` | location: type a path (Tab completes folder names, `~` is your home folder) |
 
 | Key | Action |
 | --- | --- |
