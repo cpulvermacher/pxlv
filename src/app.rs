@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
-use egui::{AtomExt as _, DragAndDrop, Key, Modifiers, Popup};
+use egui::{AtomExt as _, DragAndDrop, Key, Modifiers, Popup, ThemePreference};
 
 use crate::commands::{self, Cmd, Menu};
 use crate::fileops::{self, DragFiles, OpJob, OpKind, OpResult};
@@ -177,6 +177,10 @@ pub struct App {
     /// winit reports them itself (egui's `zoom_delta`).
     #[cfg(target_os = "linux")]
     pinch: Option<std::sync::Arc<crate::gestures::Pinch>>,
+    theme: ThemePreference,
+    /// The desktop's light / dark setting. On macOS winit reports it itself.
+    #[cfg(target_os = "linux")]
+    system_theme: Option<Arc<crate::system_theme::SystemTheme>>,
     message: Option<Message>,
     /// Cached date and size of the current image: (key, date text, size).
     date_cache: Option<(u64, String, Option<u64>)>,
@@ -200,6 +204,7 @@ struct Settings {
     fit_upscale: bool,
     preview: bool,
     info: bool,
+    theme: ThemePreference,
     thumb_pt: f32,
     recent_targets: Vec<PathBuf>,
     recent_dirs: Vec<PathBuf>,
@@ -217,6 +222,7 @@ impl Default for Settings {
             fit_upscale: false,
             preview: false,
             info: false,
+            theme: ThemePreference::System,
             thumb_pt: 128.0,
             recent_targets: Vec::new(),
             recent_dirs: Vec::new(),
@@ -240,6 +246,7 @@ impl App {
             fit_upscale: self.viewer.fit_upscale,
             preview: self.viewer.preview,
             info: self.info,
+            theme: self.theme,
             thumb_pt: self.thumb_pt,
             recent_targets: self.recent_targets.clone(),
             recent_dirs: self.recent_dirs.clone(),
@@ -266,6 +273,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             app.pinch = crate::gestures::start(cc);
+            app.system_theme = Some(crate::system_theme::SystemTheme::watch(cc.egui_ctx.clone()));
         }
         app
     }
@@ -279,6 +287,7 @@ impl App {
         thumb_cache: ThumbCache,
         start: PathBuf,
     ) -> Self {
+        ctx.set_theme(settings.theme);
         let thumbs = ThumbStore::new(&ctx, thumb_cache);
         let (dir, select) = if start.is_file() {
             (
@@ -345,6 +354,9 @@ impl App {
                 .collect(),
             #[cfg(target_os = "linux")]
             pinch: None,
+            theme: settings.theme,
+            #[cfg(target_os = "linux")]
+            system_theme: None,
             message: None,
             date_cache: None,
             sizes: None,
@@ -1287,6 +1299,19 @@ impl App {
                         .num_columns(2)
                         .spacing([16.0, 8.0])
                         .show(ui, |ui| {
+                            ui.label("Theme");
+                            ui.horizontal(|ui| {
+                                for (theme, name) in [
+                                    (ThemePreference::System, "System"),
+                                    (ThemePreference::Light, "Light"),
+                                    (ThemePreference::Dark, "Dark"),
+                                ] {
+                                    if ui.radio_value(&mut self.theme, theme, name).changed() {
+                                        ctx.set_theme(theme);
+                                    }
+                                }
+                            });
+                            ui.end_row();
                             ui.label("Thumbnail size");
                             ui.add(
                                 egui::Slider::new(&mut self.thumb_pt, 48.0..=384.0)
@@ -2392,6 +2417,11 @@ fn fmt_n(n: usize) -> String {
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        raw_input.system_theme = self.system_theme.as_ref().and_then(|t| t.get());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

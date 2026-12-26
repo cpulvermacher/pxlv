@@ -615,6 +615,30 @@ fn settings_dialog() {
 }
 
 #[test]
+fn theme_setting() {
+    let f = Fixture::new("theme");
+    let mut h = f.harness(f.dir(), Settings::default());
+    assert_eq!(h.state().settings().theme, ThemePreference::System);
+    press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
+    for (label, pref, theme) in [
+        ("Light", ThemePreference::Light, egui::Theme::Light),
+        ("Dark", ThemePreference::Dark, egui::Theme::Dark),
+    ] {
+        h.get_by_label(label).click();
+        h.step();
+        h.step();
+        assert_eq!(h.ctx.theme(), theme);
+        assert_eq!(h.state().settings().theme, pref);
+    }
+    let settings = Settings {
+        theme: ThemePreference::Light,
+        ..Settings::default()
+    };
+    let h = f.harness(f.dir(), settings);
+    assert_eq!(h.state().ctx.theme(), egui::Theme::Light);
+}
+
+#[test]
 fn copy_into_new_folder() {
     let f = Fixture::new("copy");
     let mut h = f.harness(f.dir().join("a.jpg"), Settings::default());
