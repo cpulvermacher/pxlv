@@ -36,7 +36,7 @@ commands also have a direct key.
 
 | Menu | Direct | Action |
 | --- | --- | --- |
-| `F` `S` | `Ctrl+,` | settings (thumbnail size, thumbnail preview while an image loads) |
+| `F` `S` | `Ctrl+,` | settings (light / dark theme, thumbnail size, thumbnail preview while an image loads) |
 | `F` `H` | `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
 | `F` `R` | `F5` | rescan |
 | `F` `Q` | `Ctrl+Q` | quit |
