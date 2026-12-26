@@ -339,10 +339,11 @@ fn build_pyramid(img: decode::Rgba) -> Vec<ColorImage> {
 
 fn load(path: &Path, max_tex: u32, target: Target) -> Result<Decoded, String> {
     let data = decode::read_file(path)?;
-    let target = if decode::is_gif(&data) {
-        Target::Full
-    } else {
-        target
+    let target = match target {
+        // Zoomed out: many may be visible, and all their frames are kept.
+        Target::Scale(z) if z < 1.0 => target,
+        _ if decode::is_gif(&data) => Target::Full,
+        _ => target,
     };
     let d = decode::decode_view(&data, max_tex, target)?;
     let small = d.image.width.max(d.image.height) <= MIN_LEVEL;
