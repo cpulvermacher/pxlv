@@ -52,8 +52,6 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 x11rb = { version = "0.13", features = ["xinput"] }
 trash = "5.4.0"
-zbus = { version = "6.9.0", default-features = false, features = ["default-rt", "proxy"] }
-futures-util = { version = "0.3.34", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

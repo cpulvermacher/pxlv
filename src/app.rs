@@ -178,9 +178,6 @@ pub struct App {
     #[cfg(target_os = "linux")]
     pinch: Option<std::sync::Arc<crate::gestures::Pinch>>,
     theme: ThemePreference,
-    /// The desktop's light / dark setting. On macOS winit reports it itself.
-    #[cfg(target_os = "linux")]
-    system_theme: Option<Arc<crate::system_theme::SystemTheme>>,
     message: Option<Message>,
     /// Cached date and size of the current image: (key, date text, size).
     date_cache: Option<(u64, String, Option<u64>)>,
@@ -222,13 +219,26 @@ impl Default for Settings {
             fit_upscale: false,
             preview: false,
             info: false,
-            theme: ThemePreference::System,
+            theme: DEFAULT_THEME,
             thumb_pt: 128.0,
             recent_targets: Vec::new(),
             recent_dirs: Vec::new(),
         }
     }
 }
+
+/// winit doesn't report the system theme on Linux.
+const THEMES: &[(ThemePreference, &str)] = &[
+    #[cfg(not(target_os = "linux"))]
+    (ThemePreference::System, "System"),
+    (ThemePreference::Light, "Light"),
+    (ThemePreference::Dark, "Dark"),
+];
+const DEFAULT_THEME: ThemePreference = if cfg!(target_os = "linux") {
+    ThemePreference::Dark
+} else {
+    ThemePreference::System
+};
 
 const SETTINGS_KEY: &str = "settings";
 /// How many recent directories the path bar dropdown remembers.
@@ -273,7 +283,6 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             app.pinch = crate::gestures::start(cc);
-            app.system_theme = Some(crate::system_theme::SystemTheme::watch(cc.egui_ctx.clone()));
         }
         app
     }
@@ -355,8 +364,6 @@ impl App {
             #[cfg(target_os = "linux")]
             pinch: None,
             theme: settings.theme,
-            #[cfg(target_os = "linux")]
-            system_theme: None,
             message: None,
             date_cache: None,
             sizes: None,
@@ -1008,7 +1015,7 @@ impl App {
                     !exists && !target.exists() && target.parent().is_some_and(Path::is_dir);
                 let mut confirm = false;
                 let mut close = false;
-                let modal = egui::Modal::new(egui::Id::unique("move_dialog")).show(ctx, |ui| {
+                let modal = dialog(ctx, "move_dialog").show(ctx, |ui| {
                     ui.set_width(520.0);
                     let n = items.len();
                     let verb = if copy { "Copy" } else { "Move" };
@@ -1020,7 +1027,7 @@ impl App {
                     } else {
                         format!("{verb} {} files", fmt_n(n))
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     ui.label("Destination folder:");
                     let te =
                         ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
@@ -1042,7 +1049,7 @@ impl App {
                         ui.colored_label(ui.visuals().error_fg_color, e);
                     }
                     if !self.recent_targets.is_empty() {
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
                         ui.label("Recent:");
                         for d in &self.recent_targets {
                             let r = ui.selectable_label(false, d.display().to_string());
@@ -1054,8 +1061,7 @@ impl App {
                             }
                         }
                     }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    dialog_buttons(ui, |ui| {
                         let label = match (can_create, copy) {
                             (true, false) => "Create folder and move",
                             (true, true) => "Create folder and copy",
@@ -1110,19 +1116,18 @@ impl App {
             Dialog::ConfirmDelete { items, listing_id } => {
                 let mut confirm = false;
                 let mut close = false;
-                let modal = egui::Modal::new(egui::Id::unique("delete_dialog")).show(ctx, |ui| {
+                let modal = dialog(ctx, "delete_dialog").show(ctx, |ui| {
                     ui.set_width(420.0);
                     let n = items.len();
                     ui.heading("Delete permanently?");
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     if n == 1 {
                         ui.label(items[0].1.display().to_string());
                     } else {
                         ui.label(format!("{} files", fmt_n(n)));
                     }
                     ui.label("This cannot be undone. (Use Delete without Shift to move to trash.)");
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    dialog_buttons(ui, |ui| {
                         let del = egui::Button::new(
                             egui::RichText::new("Delete").color(ui.visuals().error_fg_color),
                         );
@@ -1152,74 +1157,72 @@ impl App {
                 }
                 let n = files.len();
                 let mut close = false;
-                let modal =
-                    egui::Modal::new(egui::Id::unique("open_with_dialog")).show(ctx, |ui| {
-                        ui.set_width(420.0);
-                        let what = if n == 1 {
-                            files[0].file_name().unwrap_or_default().to_string_lossy()
-                        } else {
-                            format!("{n} files").into()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("Open {what} with")).heading(),
-                            )
-                            .truncate(),
-                        );
-                        ui.add_space(6.0);
-                        // Keys count even before the applications are listed.
-                        const DIGITS: [Key; 9] = [
-                            Key::Num1,
-                            Key::Num2,
-                            Key::Num3,
-                            Key::Num4,
-                            Key::Num5,
-                            Key::Num6,
-                            Key::Num7,
-                            Key::Num8,
-                            Key::Num9,
-                        ];
-                        for (i, k) in DIGITS.into_iter().enumerate() {
-                            if ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, k)) {
-                                chosen = Some(i);
-                            }
+                let modal = dialog(ctx, "open_with_dialog").show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    let what = if n == 1 {
+                        files[0].file_name().unwrap_or_default().to_string_lossy()
+                    } else {
+                        format!("{n} files").into()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("Open {what} with")).heading(),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(10.0);
+                    // Keys count even before the applications are listed.
+                    const DIGITS: [Key; 9] = [
+                        Key::Num1,
+                        Key::Num2,
+                        Key::Num3,
+                        Key::Num4,
+                        Key::Num5,
+                        Key::Num6,
+                        Key::Num7,
+                        Key::Num8,
+                        Key::Num9,
+                    ];
+                    for (i, k) in DIGITS.into_iter().enumerate() {
+                        if ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, k)) {
+                            chosen = Some(i);
                         }
-                        if searching && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            chosen = Some(0);
+                    }
+                    if searching && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        chosen = Some(0);
+                    }
+                    match &apps {
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Looking for applications…");
+                            });
                         }
-                        match &apps {
-                            None => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("Looking for applications…");
-                                });
-                            }
-                            Some(apps) if apps.is_empty() => {
-                                ui.label("No application found for these files");
-                            }
-                            Some(apps) => {
-                                let max_h = (ctx.content_rect().height() - 160.0).max(100.0);
-                                egui::ScrollArea::vertical()
-                                    .max_height(max_h)
-                                    .show(ui, |ui| {
-                                        for (i, app) in apps.iter().enumerate() {
-                                            let r = app_row(ui, i, app);
-                                            if searching && i == 0 {
-                                                r.request_focus();
-                                            }
-                                            if r.gained_focus() {
-                                                r.scroll_to_me(None);
-                                            }
-                                            if r.clicked() {
-                                                chosen = Some(i);
-                                            }
+                        Some(apps) if apps.is_empty() => {
+                            ui.label("No application found for these files");
+                        }
+                        Some(apps) => {
+                            let max_h = (ctx.content_rect().height() - 210.0).max(100.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(max_h)
+                                .show(ui, |ui| {
+                                    for (i, app) in apps.iter().enumerate() {
+                                        let r = app_row(ui, i, app);
+                                        if searching && i == 0 {
+                                            r.request_focus();
                                         }
-                                    });
-                            }
+                                        if r.gained_focus() {
+                                            r.scroll_to_me(None);
+                                        }
+                                        if r.clicked() {
+                                            chosen = Some(i);
+                                        }
+                                    }
+                                });
                         }
-                        ui.add_space(8.0);
-                        close = ui.button("Cancel").clicked();
-                    });
+                    }
+                    dialog_buttons(ui, |ui| close = ui.button("Cancel").clicked());
+                });
                 if close || modal.should_close() {
                     return;
                 }
@@ -1240,26 +1243,24 @@ impl App {
             }
             Dialog::OpenWithTooMany => {
                 let mut close = false;
-                let modal =
-                    egui::Modal::new(egui::Id::unique("open_with_many_dialog")).show(ctx, |ui| {
-                        ui.set_width(420.0);
-                        ui.heading("Too many files selected");
-                        ui.add_space(6.0);
-                        ui.label(format!(
-                            "Open with… takes at most {} files; {} are selected.",
-                            openwith::MAX_FILES,
-                            fmt_n(self.marks.len())
-                        ));
-                        ui.add_space(8.0);
-                        close = ui.button("Close").clicked();
-                    });
+                let modal = dialog(ctx, "open_with_many_dialog").show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.heading("Too many files selected");
+                    ui.add_space(10.0);
+                    ui.label(format!(
+                        "Open with… takes at most {} files; {} are selected.",
+                        openwith::MAX_FILES,
+                        fmt_n(self.marks.len())
+                    ));
+                    dialog_buttons(ui, |ui| close = ui.button("Close").clicked());
+                });
                 if !close && !modal.should_close() {
                     self.dialog = Dialog::OpenWithTooMany;
                 }
             }
             Dialog::Help => {
                 let mut close = false;
-                let modal = egui::Modal::new(egui::Id::unique("help_dialog")).show(ctx, |ui| {
+                let modal = dialog(ctx, "help_dialog").show(ctx, |ui| {
                     ui.set_width(700.0);
                     // Sides, not a right-to-left layout in a horizontal row:
                     // that grows the auto-sized modal a bit every frame.
@@ -1268,19 +1269,16 @@ impl App {
                         |ui| ui.heading("Keyboard shortcuts"),
                         |ui| ui.weak(concat!("pxlv ", env!("CARGO_PKG_VERSION"))),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     // Full height from the first frame (an auto-shrinking
                     // scroll area grows a few points per frame).
-                    let max_h = (ctx.content_rect().height() - 140.0).max(100.0);
+                    let max_h = (ctx.content_rect().height() - 190.0).max(100.0);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, true])
                         .max_height(max_h)
                         .min_scrolled_height(max_h)
                         .show(ui, help::ui);
-                    ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
+                    dialog_buttons(ui, |ui| close = ui.button("Close").clicked());
                 });
                 // Esc / click outside (should_close), or the opening key again.
                 close |= modal.should_close()
@@ -1291,21 +1289,18 @@ impl App {
             }
             Dialog::Settings => {
                 let mut close = false;
-                let modal = egui::Modal::new(egui::Id::unique("settings_dialog")).show(ctx, |ui| {
+                let modal = dialog(ctx, "settings_dialog").show(ctx, |ui| {
                     ui.set_width(420.0);
                     ui.heading("Settings");
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     egui::Grid::new("settings")
                         .num_columns(2)
-                        .spacing([16.0, 8.0])
+                        .spacing([24.0, 14.0])
                         .show(ui, |ui| {
                             ui.label("Theme");
                             ui.horizontal(|ui| {
-                                for (theme, name) in [
-                                    (ThemePreference::System, "System"),
-                                    (ThemePreference::Light, "Light"),
-                                    (ThemePreference::Dark, "Dark"),
-                                ] {
+                                ui.spacing_mut().item_spacing.x = 16.0;
+                                for &(theme, name) in THEMES {
                                     if ui.radio_value(&mut self.theme, theme, name).changed() {
                                         ctx.set_theme(theme);
                                     }
@@ -1330,10 +1325,7 @@ impl App {
                             );
                             ui.end_row();
                         });
-                    ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
+                    dialog_buttons(ui, |ui| close = ui.button("Close").clicked());
                 });
                 // Esc / click outside, or the opening shortcut again.
                 close |= modal.should_close()
@@ -1352,14 +1344,14 @@ impl App {
                 let single = items.len() == 1;
                 let mut confirm = false;
                 let mut close = false;
-                let modal = egui::Modal::new(egui::Id::unique("rename_dialog")).show(ctx, |ui| {
+                let modal = dialog(ctx, "rename_dialog").show(ctx, |ui| {
                     ui.set_width(520.0);
                     ui.heading(if single {
                         "Rename".to_string()
                     } else {
                         format!("Rename {} files", fmt_n(items.len()))
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     if !single {
                         ui.label(
                             "New name. {name} is each file's current name without the \
@@ -1417,8 +1409,7 @@ impl App {
                         }
                         Ok(_) => {}
                     }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    dialog_buttons(ui, |ui| {
                         if ui
                             .add_enabled(plan.is_ok(), egui::Button::new("Rename"))
                             .clicked()
@@ -1453,47 +1444,45 @@ impl App {
             } => {
                 let mut confirm = false;
                 let mut close = false;
-                let modal =
-                    egui::Modal::new(egui::Id::unique("rename_dir_dialog")).show(ctx, |ui| {
-                        ui.set_width(520.0);
-                        ui.heading("Rename folder");
-                        ui.add_space(6.0);
-                        let out = egui::TextEdit::singleline(&mut text)
-                            .desired_width(f32::INFINITY)
-                            .show(ui);
-                        if focus {
-                            out.response.request_focus();
-                            let mut state = out.state.clone();
-                            state
-                                .cursor
-                                .set_char_range(Some(egui::text::CCursorRange::two(
-                                    egui::text::CCursor::new(0),
-                                    egui::text::CCursor::new(text.chars().count()),
-                                )));
-                            state.store(ui.ctx(), out.response.id);
-                        }
-                        if out.response.changed() {
-                            error = fileops::check_name(&text).err();
-                        }
-                        if out.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let modal = dialog(ctx, "rename_dir_dialog").show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.heading("Rename folder");
+                    ui.add_space(10.0);
+                    let out = egui::TextEdit::singleline(&mut text)
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
+                    if focus {
+                        out.response.request_focus();
+                        let mut state = out.state.clone();
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(text.chars().count()),
+                            )));
+                        state.store(ui.ctx(), out.response.id);
+                    }
+                    if out.response.changed() {
+                        error = fileops::check_name(&text).err();
+                    }
+                    if out.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        confirm = true;
+                    }
+                    if let Some(e) = &error {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    }
+                    dialog_buttons(ui, |ui| {
+                        if ui
+                            .add_enabled(error.is_none(), egui::Button::new("Rename"))
+                            .clicked()
+                        {
                             confirm = true;
                         }
-                        if let Some(e) = &error {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
+                        if ui.button("Cancel").clicked() {
+                            close = true;
                         }
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(error.is_none(), egui::Button::new("Rename"))
-                                .clicked()
-                            {
-                                confirm = true;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
-                        });
                     });
+                });
                 if close || modal.should_close() {
                     return;
                 }
@@ -2402,6 +2391,21 @@ fn fmt_time(ns: i64) -> String {
     )
 }
 
+/// A modal dialog with room around its content.
+fn dialog(ctx: &egui::Context, id: &str) -> egui::Modal {
+    egui::Modal::new(egui::Id::unique(id))
+        .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20))
+}
+
+/// The bottom row of a dialog, filled from the right: primary button first.
+fn dialog_buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(16.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
+        egui::Sides::new().show(ui, |_| {}, add);
+    });
+}
+
 fn fmt_n(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -2417,11 +2421,6 @@ fn fmt_n(n: usize) -> String {
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings());
-    }
-
-    #[cfg(target_os = "linux")]
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        raw_input.system_theme = self.system_theme.as_ref().and_then(|t| t.get());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
