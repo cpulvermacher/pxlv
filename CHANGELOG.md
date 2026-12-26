@@ -1,5 +1,8 @@
 # Change Log
 
+## [0.18.0] (pre-release)
+- JPEGs are decoded with zune-jpeg (Rust) instead of libjpeg-turbo; building no longer needs CMake and NASM
+
 ## [0.17.0]
 - Open with… (`E` `O`): open files in another application; edited files are reloaded when you return
 - Clipboard support for input fields
