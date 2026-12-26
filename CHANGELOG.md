@@ -3,6 +3,7 @@
 ## [0.19.2]
 - Menus also open with Alt + the underlined letter
 - Tab completion of folder names in the move and copy dialogs
+- Stream mode: zoom like in single mode (`1`, `+`, `-`, Ctrl+wheel, pinch) and drag to pan
 - "Hidden files" is no longer shown in the status bar
 - Folders with huge or broken image files use much less memory; files over 512 MiB are not opened
 
