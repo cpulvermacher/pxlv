@@ -117,14 +117,13 @@ jobs:
   # instead of using a workflow_run trigger, which doesn't fire for runs started
   # with GITHUB_TOKEN.
   retry:
-    name: Retry or report
+    name: Retry
     needs: [build, publish]
     if: always() && needs.publish.result != 'success'
     runs-on: ubuntu-24.04
     permissions:
       actions: write
       checks: read
-      issues: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -132,7 +131,6 @@ jobs:
       TAG: ${{ inputs.tag }}
       ATTEMPT: ${{ inputs.attempt }}
       MAX_ATTEMPTS: 12
-      FAILED: ${{ contains(needs.*.result, 'failure') }}
       RUN: ${{ github.run_id }}/attempts/${{ github.run_attempt }}
     steps:
       - run: |
@@ -143,11 +141,8 @@ jobs:
             messages=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
             if grep -q "not acquired by Runner" <<< "$messages"; then no_runner=true; fi
           done
-          echo "no runner: $no_runner, failed: $FAILED, attempt: $ATTEMPT"
+          echo "no runner: $no_runner, attempt: $ATTEMPT"
 
           if [ "$no_runner" = true ] && [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
             gh workflow run release-macos.yml --ref "$REF" -f tag="$TAG" -f attempt="$((ATTEMPT + 1))"
-          elif [ "$no_runner" = true ] || [ "$FAILED" = true ]; then
-            gh api "repos/$GH_REPO/issues" -f title="macOS build of $TAG failed" \
-              -f body="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$RUN (try $ATTEMPT, no runner: $no_runner)" > /dev/null
           fi
