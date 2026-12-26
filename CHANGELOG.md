@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 - Info overlay no longer repeats the position counter from the status bar
-- "Rename current folder" is no longer in the context menu of images
+- "Rename current folder" is no longer in the context menu of images; its key is now `E` `F` (was `E` `Shift+R`)
 
 ## [0.19.0]
 - Images use the full window height: menus, path and fit mode are above the folder tree, the status bar is below the thumbnails

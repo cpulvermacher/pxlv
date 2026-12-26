@@ -172,7 +172,7 @@ pub const SECTIONS: &[Section] = &[
             entry(
                 Cmd::RenameDir,
                 "Rename current folder…",
-                (SHIFT, Key::R),
+                (NONE, Key::F),
                 &[],
             ),
             entry(

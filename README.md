@@ -45,7 +45,7 @@ commands also have a direct key.
 | `E` `M` | | move to folder… (creates the folder if it's missing) |
 | `E` `C` | | copy to folder… (same dialog; never overwrites, keeps timestamps) |
 | `E` `R` | | rename; with several files selected, a template where `{name}` is each current name without extension and `{ext}` its extension (with the dot), e.g. `holiday_{name}{ext}` |
-| `E` `Shift+R` | | rename the current folder (other folders: right-click in the tree) |
+| `E` `F` | | rename the current folder (other folders: right-click in the tree) |
 | `E` `T` | `Del` | move to trash |
 | `E` `D` | `Shift+Del` | delete permanently (asks first) |
 | `E` `A` | `Ctrl+A` | select all |

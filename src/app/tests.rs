@@ -512,7 +512,7 @@ fn rename_current_folder_and_undo() {
     let f = Fixture::new("rename-dir");
     let mut h = f.harness(f.dir().join("c.jpg"), Settings::default());
     press(&mut h, Key::E);
-    press_mod(&mut h, Modifiers::SHIFT, Key::R);
+    press(&mut h, Key::F);
     assert!(matches!(h.state().dialog, Dialog::RenameDir { .. }));
     h.step(); // the whole name is selected
     type_text(&mut h, "pics");
@@ -759,11 +759,11 @@ fn menus_open_and_close_with_keys() {
     assert_eq!(open_menu(&h), None);
     assert!(!h.state().viewer.fit_upscale);
     assert!(matches!(h.state().dialog, Dialog::None));
-    // A modifier key on its own keeps it open (Shift+R).
+    // A modifier key on its own keeps it open.
     press(&mut h, Key::E);
     press(&mut h, Key::ShiftLeft);
     assert_eq!(open_menu(&h), Some(Menu::Edit));
-    press_mod(&mut h, Modifiers::SHIFT, Key::R);
+    press(&mut h, Key::F);
     assert!(matches!(h.state().dialog, Dialog::RenameDir { .. }));
     // No menus while a dialog is open.
     press(&mut h, Key::V);
