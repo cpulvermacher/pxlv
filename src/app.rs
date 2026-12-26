@@ -148,6 +148,8 @@ pub struct App {
     grid: GridState,
     viewer: ViewerState,
     fullscreen: bool,
+    /// Show the info overlay on the image.
+    info: bool,
     thumb_pt: f32,
     last_scan: Option<(Duration, usize)>,
     ctx: egui::Context,
@@ -197,6 +199,7 @@ struct Settings {
     fit_width: bool,
     fit_upscale: bool,
     preview: bool,
+    info: bool,
     thumb_pt: f32,
     recent_targets: Vec<PathBuf>,
     recent_dirs: Vec<PathBuf>,
@@ -213,6 +216,7 @@ impl Default for Settings {
             fit_width: false,
             fit_upscale: false,
             preview: false,
+            info: false,
             thumb_pt: 128.0,
             recent_targets: Vec::new(),
             recent_dirs: Vec::new(),
@@ -220,6 +224,8 @@ impl Default for Settings {
     }
 }
 
+/// Room the zoom / fit box needs next to the menus.
+const FIT_WIDTH: f32 = 112.0;
 const SETTINGS_KEY: &str = "settings";
 /// How many recent directories the path bar dropdown remembers.
 const RECENT_DIRS: usize = 15;
@@ -235,6 +241,7 @@ impl App {
             fit_width: self.viewer.fit_width,
             fit_upscale: self.viewer.fit_upscale,
             preview: self.viewer.preview,
+            info: self.info,
             thumb_pt: self.thumb_pt,
             recent_targets: self.recent_targets.clone(),
             recent_dirs: self.recent_dirs.clone(),
@@ -303,6 +310,7 @@ impl App {
             grid: GridState::default(),
             viewer: ViewerState::default(),
             fullscreen: false,
+            info: settings.info,
             thumb_pt: settings.thumb_pt.clamp(48.0, 384.0),
             last_scan: None,
             ctx: ctx.clone(),
@@ -1613,7 +1621,7 @@ impl App {
             Cmd::Stream => self.viewer.mode == Mode::Stream,
             Cmd::Recursive => self.recursive,
             Cmd::Hidden => self.show_hidden,
-            Cmd::Preview => self.viewer.preview,
+            Cmd::Info => self.info,
             Cmd::Fullscreen => self.fullscreen,
             Cmd::SortName => self.sort.key == SortKey::Name,
             Cmd::SortDate => self.sort.key == SortKey::Date,
@@ -1644,7 +1652,7 @@ impl App {
                 self.tree.reload();
                 self.rescan();
             }
-            Cmd::Preview => self.viewer.preview = !self.viewer.preview,
+            Cmd::Info => self.info = !self.info,
             Cmd::Fullscreen => self.set_fullscreen(ctx, !self.fullscreen),
             Cmd::SortName | Cmd::SortDate => {
                 let key = if cmd == Cmd::SortDate {
@@ -1983,15 +1991,29 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        // The fit mode is next to the menus, or below them in a narrow panel.
+        let fits = ui
+            .horizontal(|ui| {
+                self.menus(ui, true);
+                let fits = ui.available_width() >= FIT_WIDTH;
+                if fits {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.fit_box(ui);
+                    });
+                }
+                fits
+            })
+            .inner;
+        if !fits {
+            self.fit_box(ui);
+        }
         ui.horizontal(|ui| {
-            self.menus(ui, true);
-            ui.separator();
             if ui.button("Up").on_hover_text(hint(Cmd::Parent)).clicked() {
                 self.run(ui.ctx(), Cmd::Parent);
             }
             let te = egui::TextEdit::singleline(&mut self.path_edit)
                 .hint_text("Folder or image path")
-                .desired_width(ui.available_width() - 145.0)
+                .desired_width(ui.available_width() - 32.0)
                 .show(ui);
             let r = te.response;
             if std::mem::take(&mut self.focus_path) {
@@ -2015,7 +2037,7 @@ impl App {
                 }
             }
             // Recent directories: a ▾ button whose list drops down below the
-            // path field, as wide as the field.
+            // path field, at least as wide as the field.
             let mut go = None;
             let button = ui
                 .add_enabled(self.recent_dirs.len() > 1, egui::Button::new("▾"))
@@ -2026,13 +2048,14 @@ impl App {
                         .unwrap()
                 ));
             let field = r.rect.union(button.rect);
+            let width = field.width().max(480.0);
             Popup::menu(&button)
                 .id(recent_popup_id())
                 .anchor(egui::PopupAnchor::ParentRect(field))
                 .align(egui::RectAlign::BOTTOM_START)
-                .width(field.width())
+                .width(width)
                 .show(|ui| {
-                    ui.set_min_width(field.width());
+                    ui.set_min_width(width);
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                         let home = dirs::home_dir();
                         for d in self.recent_dirs.iter().filter(|d| **d != self.dir) {
@@ -2066,45 +2089,48 @@ impl App {
                     });
                 }
             }
-            // Zoom / fit: shows the current state, also lets you pick one.
-            let current = self.viewer.fit_mode();
-            let text = match self.viewer.manual_zoom_pct() {
-                Some(p) => format!("{p:.0} %"),
-                None => current.label().to_string(),
-            };
-            let manual = self.viewer.manual_zoom_pct().is_some();
-            egui::ComboBox::from_id_salt("fit")
-                .selected_text(text)
-                .width(96.0)
-                .show_ui(ui, |ui| {
-                    let key = |cmd| commands::get(cmd).direct_text().unwrap();
-                    for m in FitMode::ALL {
-                        let cmd = if m == FitMode::Width {
-                            Cmd::FitWidth
-                        } else {
-                            Cmd::Fit
-                        };
-                        let button = egui::Button::selectable(!manual && m == current, m.label())
-                            .shortcut_text(key(cmd));
-                        if ui.add(button).clicked() {
-                            self.viewer.set_fit_mode(m);
-                        }
-                    }
-                    let single = self.viewer.mode == Mode::Single;
-                    if ui
-                        .add_enabled(
-                            single,
-                            egui::Button::selectable(false, "100 %")
-                                .shortcut_text(key(Cmd::ZoomActual)),
-                        )
-                        .clicked()
-                    {
-                        self.viewer.zoom_request = Some(ZoomReq::Actual);
-                    }
-                })
-                .response
-                .on_hover_text(commands::localize("Zoom (+/- or Ctrl+wheel)"));
         });
+    }
+
+    /// Zoom / fit: shows the current state, also lets you pick one.
+    fn fit_box(&mut self, ui: &mut egui::Ui) {
+        let current = self.viewer.fit_mode();
+        let text = match self.viewer.manual_zoom_pct() {
+            Some(p) => format!("{p:.0} %"),
+            None => current.label().to_string(),
+        };
+        let manual = self.viewer.manual_zoom_pct().is_some();
+        egui::ComboBox::from_id_salt("fit")
+            .selected_text(text)
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                let key = |cmd| commands::get(cmd).direct_text().unwrap();
+                for m in FitMode::ALL {
+                    let cmd = if m == FitMode::Width {
+                        Cmd::FitWidth
+                    } else {
+                        Cmd::Fit
+                    };
+                    let button = egui::Button::selectable(!manual && m == current, m.label())
+                        .shortcut_text(key(cmd));
+                    if ui.add(button).clicked() {
+                        self.viewer.set_fit_mode(m);
+                    }
+                }
+                let single = self.viewer.mode == Mode::Single;
+                if ui
+                    .add_enabled(
+                        single,
+                        egui::Button::selectable(false, "100 %")
+                            .shortcut_text(key(Cmd::ZoomActual)),
+                    )
+                    .clicked()
+                {
+                    self.viewer.zoom_request = Some(ZoomReq::Actual);
+                }
+            })
+            .response
+            .on_hover_text(commands::localize("Zoom (+/- or Ctrl+wheel)"));
     }
 
     /// Settings that change what is listed or how, if not the default.
@@ -2119,31 +2145,79 @@ impl App {
         let on: Vec<&str> = modes.iter().filter(|m| m.0).map(|m| m.1).collect();
         if !on.is_empty() {
             ui.separator();
-            ui.label(on.join(" · "));
+            ui.add(egui::Label::new(on.join(" · ")).truncate());
         }
     }
 
-    fn status(&mut self, ui: &mut egui::Ui) {
-        // Date of the current image (from the listing, or one stat per change).
-        if !self.listing.is_empty() {
-            let i = self.selected;
-            let key = key_for(&self.listing, i);
-            if self.date_cache.as_ref().is_none_or(|(k, ..)| *k != key) {
-                use std::os::unix::fs::MetadataExt;
-                let meta = std::fs::metadata(self.listing.path(i)).ok();
-                let mtime = self.listing.mtime(i).or_else(|| {
-                    let m = meta.as_ref()?;
-                    Some(m.mtime() * 1_000_000_000 + m.mtime_nsec())
-                });
-                self.date_cache = Some((
-                    key,
-                    mtime.map(fmt_time).unwrap_or_default(),
-                    meta.map(|m| m.len()),
-                ));
-            }
+    /// Modification date and size of the current image (one stat per change).
+    fn current_meta(&mut self) -> (String, Option<u64>) {
+        let i = self.selected;
+        let key = key_for(&self.listing, i);
+        if self.date_cache.as_ref().is_none_or(|(k, ..)| *k != key) {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(self.listing.path(i)).ok();
+            let mtime = self.listing.mtime(i).or_else(|| {
+                let m = meta.as_ref()?;
+                Some(m.mtime() * 1_000_000_000 + m.mtime_nsec())
+            });
+            self.date_cache = Some((
+                key,
+                mtime.map(fmt_time).unwrap_or_default(),
+                meta.map(|m| m.len()),
+            ));
         }
-        ui.horizontal(|ui| {
-            if let Some(job) = &self.op {
+        self.date_cache
+            .as_ref()
+            .map(|(_, date, size)| (date.clone(), *size))
+            .unwrap_or_default()
+    }
+
+    /// Name and details of the current image, in the corner of `area`.
+    fn info_overlay(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+        if self.listing.is_empty() {
+            return;
+        }
+        let (date, size) = self.current_meta();
+        let l = &self.listing;
+        let i = self.selected;
+        let name = if l.recursive {
+            l.path(i)
+                .strip_prefix(&l.root)
+                .map_or_else(|_| l.path(i), Path::to_path_buf)
+                .display()
+                .to_string()
+        } else {
+            l.name(i).into_owned()
+        };
+        let mut details = vec![format!("{} / {}", fmt_n(i + 1), fmt_n(l.len()))];
+        if let Some(FullEntry::Ready(f)) = self.full.peek(key_for(l, i)) {
+            details.push(format!("{}×{}", f.orig[0], f.orig[1]));
+        }
+        details.extend(size.map(crate::sizes::fmt_size));
+        details.extend(Some(date).filter(|d| !d.is_empty()));
+
+        let (margin, padding) = (10.0, egui::vec2(10.0, 6.0));
+        let galley = ui.painter().layout(
+            format!("{name}\n{}", details.join("  ·  ")),
+            egui::FontId::proportional(14.0),
+            egui::Color32::WHITE,
+            (area.width() - 2.0 * (margin + padding.x)).max(50.0),
+        );
+        let text = egui::Align2::LEFT_BOTTOM
+            .align_size_within_rect(galley.size(), area.shrink(margin).shrink2(padding));
+        ui.painter().rect_filled(
+            text.expand2(padding),
+            6.0,
+            egui::Color32::from_black_alpha(150),
+        );
+        // Not selectable, so clicks and drags still reach the image.
+        ui.put(text, egui::Label::new(galley).selectable(false));
+    }
+
+    /// Running operation or last message, then a line about the folder.
+    fn status(&mut self, ui: &mut egui::Ui) {
+        if let Some(job) = &self.op {
+            ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(format!(
                     "{}… {} / {}",
@@ -2154,54 +2228,48 @@ impl App {
                 if ui.small_button("Cancel").clicked() {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
-                ui.separator();
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-            } else if let Some(m) = &self.message {
-                let ttl = if m.error { 30 } else { 8 };
-                if m.at.elapsed() < Duration::from_secs(ttl) {
-                    let mut rt = egui::RichText::new(&m.text);
-                    if m.error {
-                        rt = rt.color(ui.visuals().warn_fg_color);
-                    }
-                    let max_w = (ui.available_width() * 0.5).max(200.0);
-                    let r = ui.scope(|ui| {
-                        ui.set_max_width(max_w);
-                        ui.add(egui::Label::new(rt).truncate())
-                    });
-                    let r = r.inner;
-                    if !m.details.is_empty() {
-                        r.on_hover_ui(|ui| {
-                            for d in m.details.iter().take(30) {
-                                ui.label(d);
-                            }
-                            if m.details.len() > 30 {
-                                ui.label(format!("… and {} more", m.details.len() - 30));
-                            }
-                        });
-                    }
-                    ui.separator();
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        } else if let Some(m) = &self.message {
+            let ttl = if m.error { 30 } else { 8 };
+            if m.at.elapsed() < Duration::from_secs(ttl) {
+                let mut rt = egui::RichText::new(&m.text);
+                if m.error {
+                    rt = rt.color(ui.visuals().warn_fg_color);
                 }
+                let r = ui.add(egui::Label::new(rt).wrap());
+                if !m.details.is_empty() {
+                    r.on_hover_ui(|ui| {
+                        for d in m.details.iter().take(30) {
+                            ui.label(d);
+                        }
+                        if m.details.len() > 30 {
+                            ui.label(format!("… and {} more", m.details.len() - 30));
+                        }
+                    });
+                }
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+        }
+        ui.horizontal(|ui| {
+            if let Some(job) = &self.scan {
+                ui.spinner();
+                let text = format!(
+                    "Scanning… {} images in {} folders",
+                    fmt_n(job.progress.files.load(Ordering::Relaxed)),
+                    fmt_n(job.progress.dirs.load(Ordering::Relaxed))
+                );
+                ui.add(egui::Label::new(text).truncate());
+                return;
             }
             if !self.marks.is_empty() {
                 ui.strong(format!("{} selected", fmt_n(self.marks.len())));
                 ui.separator();
             }
-            if let Some(job) = &self.scan {
-                ui.spinner();
-                ui.label(format!(
-                    "Scanning… {} images in {} folders",
-                    fmt_n(job.progress.files.load(Ordering::Relaxed)),
-                    fmt_n(job.progress.dirs.load(Ordering::Relaxed))
-                ));
-                ui.separator();
-            }
             let l = &self.listing;
-            if l.is_empty() {
-                ui.label("No images");
-                self.status_modes(ui);
+            let text = if l.is_empty() {
+                "No images".to_string()
             } else {
-                let i = self.selected;
                 // Total size of the listed images; "…" while counting.
                 let total = match (&self.sizes, &self.size_job) {
                     (Some(s), _) if s.listing_id == l.id => {
@@ -2214,53 +2282,30 @@ impl App {
                     }
                     _ => String::new(),
                 };
-                ui.label(format!("{} / {}{total}", fmt_n(i + 1), fmt_n(l.len())));
-                self.status_modes(ui);
-                ui.separator();
-                let shown = if l.recursive {
-                    l.path(i)
-                        .strip_prefix(&l.root)
-                        .map_or_else(|_| l.path(i), Path::to_path_buf)
-                        .display()
-                        .to_string()
-                } else {
-                    l.name(i).into_owned()
-                };
-                ui.label(shown);
-                if let Some(FullEntry::Ready(f)) = self.full.peek(key_for(l, i)) {
-                    ui.separator();
-                    ui.label(format!("{}×{}", f.orig[0], f.orig[1]));
-                }
-                if let Some((_, _, Some(size))) = &self.date_cache {
-                    ui.separator();
-                    ui.label(crate::sizes::fmt_size(*size));
-                }
-                if let Some((_, d, _)) = self.date_cache.as_ref().filter(|(_, d, _)| !d.is_empty())
-                {
-                    ui.separator();
-                    ui.label(d);
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some((d, n)) = self.last_scan.filter(|_| self.debug) {
-                    ui.weak(format!(
-                        "listed {} in {:.0} ms",
-                        fmt_n(n),
-                        d.as_secs_f64() * 1000.0
-                    ));
-                }
-                if self.debug && !self.frame_times.is_empty() {
-                    let max = self.frame_times.iter().max().unwrap();
-                    let avg = self.frame_times.iter().map(|&x| x as u64).sum::<u64>()
-                        / self.frame_times.len() as u64;
-                    ui.weak(format!("ui: avg {avg} µs, max {max} µs"));
-                }
-                let p = self.thumbs.pending();
-                if p > 0 {
-                    ui.weak(format!("thumbnails: {p} queued"));
-                }
-            });
+                format!("{} / {}{total}", fmt_n(self.selected + 1), fmt_n(l.len()))
+            };
+            ui.add(egui::Label::new(text).truncate());
+            self.status_modes(ui);
         });
+        if self.debug {
+            self.status_debug(ui);
+        }
+    }
+
+    fn status_debug(&self, ui: &mut egui::Ui) {
+        let mut parts = Vec::new();
+        if !self.frame_times.is_empty() {
+            let max = self.frame_times.iter().max().unwrap();
+            let avg = self.frame_times.iter().map(|&x| x as u64).sum::<u64>()
+                / self.frame_times.len() as u64;
+            parts.push(format!("ui: avg {avg} µs, max {max} µs"));
+        }
+        if let Some((d, n)) = self.last_scan {
+            let ms = d.as_secs_f64() * 1000.0;
+            parts.push(format!("listed {} in {ms:.0} ms", fmt_n(n)));
+        }
+        parts.push(format!("thumbnails: {} queued", self.thumbs.pending()));
+        ui.weak(parts.join(" · "));
     }
 }
 
@@ -2385,17 +2430,18 @@ impl App {
         let mut grid_order = Vec::new();
         let mut grid_visible = (0, 0);
         if !self.fullscreen {
-            egui::Panel::top("toolbar").show(ui, |ui| {
-                ui.add_space(2.0);
-                self.toolbar(ui);
-                ui.add_space(2.0);
-            });
-            egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
             egui::Panel::left("side")
                 .resizable(true)
                 .default_size(380.0)
-                .size_range(160.0..=2000.0)
+                // The menus need this much.
+                .size_range(250.0..=2000.0)
                 .show(ui, |ui| {
+                    egui::Panel::top("toolbar").show(ui, |ui| {
+                        ui.add_space(2.0);
+                        self.toolbar(ui);
+                        ui.add_space(2.0);
+                    });
+                    egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
                     egui::Panel::top("tree")
                         .resizable(true)
                         .default_size(260.0)
@@ -2465,6 +2511,7 @@ impl App {
             if self.fullscreen {
                 self.menus(ui, false);
             }
+            let area = ui.available_rect_before_wrap();
             let sel = (!listing.is_empty()).then_some(self.selected);
             #[cfg(target_os = "linux")]
             {
@@ -2484,6 +2531,9 @@ impl App {
                 self.grid.ensure_visible = Some(i);
             }
             wanted = out.wanted;
+            if self.info {
+                self.info_overlay(ui, area);
+            }
         });
 
         // Thumbnails: grid first; in fullscreen, those near the current image

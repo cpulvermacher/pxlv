@@ -7,7 +7,7 @@ and X11) and macOS, and is written in Rust with winit and wgpu.
 ![pxlv in recursive mode](docs/screenshot.png)
 
 Layout is Geeqie-style: a folder tree and a thumbnail grid on the left, and the
-image on the right. The image area shows either a single image or a scrollable
+image on the right, using the full window height. The image area shows either a single image or a scrollable
 stream of images. Folders in the tree show a tiny thumbnail of an image they
 contain (some image directly in the folder, found without a full scan).
 
@@ -36,7 +36,7 @@ commands also have a direct key.
 
 | Menu | Direct | Action |
 | --- | --- | --- |
-| `F` `S` | `Ctrl+,` | settings (thumbnail size, preview) |
+| `F` `S` | `Ctrl+,` | settings (thumbnail size, thumbnail preview while an image loads) |
 | `F` `H` | `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
 | `F` `R` | `F5` | rescan |
 | `F` `Q` | `Ctrl+Q` | quit |
@@ -52,7 +52,7 @@ commands also have a direct key.
 | `V` `S` | | stream mode (Space / Shift+Space step image by image) |
 | `V` `R` | | recursive mode (grid and viewer include all subfolders) |
 | `V` `H` | | hidden files and folders |
-| `V` `P` | | preview: show the thumbnail scaled up (blurry) until an image is decoded; when off (the default), the previous image stays on screen |
+| `V` `I` | | info overlay: name, dimensions, size and date on the image |
 | `V` `F` | `Enter`, `F11` | fullscreen (also double-click a thumbnail); Esc to leave |
 | `S` `N` | | sort by name |
 | `S` `D` | | sort by date modified |

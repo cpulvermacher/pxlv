@@ -686,10 +686,10 @@ fn status_bar_sizes() {
     wait(&mut h, "size count", |a| a.sizes.is_some());
     assert_eq!(h.state().sizes.as_ref().unwrap().total, all);
     h.step();
-    // "2 / 5 (… KiB total)" and the current file's size.
+    // Only the folder's totals; the current file's size is in the overlay.
     let fmt = crate::sizes::fmt_size;
     h.get_by_label(&format!("2 / 5 ({} total)", fmt(all)));
-    h.get_by_label(&fmt(size("b.jpg")));
+    assert!(h.query_by_label_contains(&fmt(size("b.jpg"))).is_none());
 
     // After a delete the total is adjusted, not counted again.
     let id = h.state().listing.id;
@@ -803,6 +803,81 @@ fn menus_with_the_mouse() {
     assert_eq!(open_menu(&h), None);
     h.step();
     h.get_by_label("Recursive"); // status bar
+}
+
+#[test]
+fn info_overlay() {
+    let f = Fixture::new("info");
+    let mut h = f.harness(f.dir().join("b.jpg"), Settings::default());
+    assert!(h.query_by_label_contains("50×30").is_none());
+    menu(&mut h, Key::V, Key::I);
+    assert!(h.state().settings().info);
+    wait(&mut h, "decode", |a| {
+        a.full.peek(key_for(&a.listing, 1)).is_some()
+    });
+    h.step();
+    let size = std::fs::metadata(f.dir().join("b.jpg")).unwrap().len();
+    let rect = {
+        let info = h.get_by_label_contains("50×30");
+        let text = info.value().unwrap();
+        assert!(text.starts_with("b.jpg\n2 / 5"), "{text}");
+        assert!(text.contains(&crate::sizes::fmt_size(size)), "{text}");
+        info.rect()
+    };
+    // At the bottom of the window: the image area has its full height.
+    assert!((770.0..800.0).contains(&rect.bottom()), "{rect:?}");
+    // A click on it still reaches the image.
+    h.hover_at(rect.center());
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: rect.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    assert_eq!(h.state().selected, 2);
+    // Also in fullscreen.
+    press(&mut h, Key::Enter);
+    h.step();
+    h.get_by_label_contains("c.jpg\n3 / 5");
+    menu(&mut h, Key::V, Key::I);
+    h.step();
+    assert!(h.query_by_label_contains("3 / 5").is_none());
+}
+
+/// The toolbar and status bar stay within the side panel, also when it is
+/// at its narrowest.
+#[test]
+fn bars_fit_the_side_panel() {
+    let f = Fixture::new("bars");
+    let settings = Settings {
+        recursive: true,
+        show_hidden: true,
+        stream: true,
+        sort_by_date: true,
+        ..Settings::default()
+    };
+    let mut h = f.harness(f.dir(), settings);
+    h.step();
+    let rect = |h: &Harness<'_, App>, label: &str| h.get_by_label(label).rect();
+    let right = rect(&h, "▾").right();
+    assert!((340.0..380.0).contains(&right), "{right}");
+    h.drag_at(egui::pos2(380.0, 700.0));
+    h.step();
+    h.hover_at(egui::pos2(20.0, 700.0));
+    h.step();
+    h.drop_at(egui::pos2(20.0, 700.0));
+    h.step();
+    h.step();
+    let right = rect(&h, "▾").right();
+    assert!((210.0..250.0).contains(&right), "{right}");
+    for label in ["File", "Go", "Up"] {
+        assert!(rect(&h, label).right() < 250.0, "{label}");
+    }
+    assert!(h.get_by_label_contains(" / 6").rect().right() < 250.0);
 }
 
 #[test]
@@ -1059,7 +1134,11 @@ fn files_edited_elsewhere_are_reloaded() {
     let f = Fixture::new("openwith-edit");
     let apps = openwith::AppsFixture::new("edit");
     logging_app(&apps, "editor", "%F");
-    let mut h = f.harness(f.dir(), Settings::default());
+    let settings = Settings {
+        info: true,
+        ..Settings::default()
+    };
+    let mut h = f.harness(f.dir(), settings);
     h.state_mut().open_env = apps.env();
     let key = key_for(&h.state().listing, 0);
     assert_eq!(key, key_for_path(&f.dir().join("a.jpg")));

@@ -17,7 +17,7 @@ pub enum Cmd {
     Stream,
     Recursive,
     Hidden,
-    Preview,
+    Info,
     Fullscreen,
     SortName,
     SortDate,
@@ -212,7 +212,7 @@ pub const SECTIONS: &[Section] = &[
                 &[],
             ),
             entry(Cmd::Hidden, "Hidden files", (NONE, Key::H), &[]),
-            entry(Cmd::Preview, "Preview while loading", (NONE, Key::P), &[]),
+            entry(Cmd::Info, "Info overlay", (NONE, Key::I), &[]),
             entry(
                 Cmd::Fullscreen,
                 "Fullscreen",

@@ -1,5 +1,10 @@
 # Change Log
 
+## [0.18.0] (pre-release)
+- Images use the full window height: menus, path and fit mode are above the folder tree, the status bar is below the thumbnails
+- Info overlay (`V` `I`) with name, dimensions, size and date of the image, which are no longer in the status bar
+- "Preview while loading" is only in the settings (was `V` `P`)
+
 ## [0.17.0]
 - Open with… (`E` `O`): open files in another application; edited files are reloaded when you return
 - Clipboard support for input fields
