@@ -111,7 +111,7 @@ commands also have a direct key.
 - **Thumbnail pipeline**: a worker pool at nice +10 with a replaceable priority
   queue. Visible items come first, then a page of prefetch. Queued work for
   items scrolled past is dropped, so dragging the scrollbar across many
-  files only decodes where you stop. JPEGs are decoded with libjpeg-turbo DCT
+  files only decodes where you stop. JPEGs are decoded with zune-jpeg DCT
   scaling (1/2, 1/4 or 1/8), then Lanczos-resized with SIMD.
 - **Full images**: two loader threads decode the current image and preload
   its neighbours (next, previous and the one after next; in stream mode the
@@ -127,10 +127,9 @@ headless benchmarks.
 
 ## Build
 
-Requires Rust 1.95 or newer, `libdav1d` (AVIF), and CMake + NASM to build the
-bundled libjpeg-turbo (the `turbojpeg` crate needs libjpeg-turbo 3.x). On Debian/Ubuntu:
+Requires Rust 1.95 or newer and `libdav1d` (AVIF). On Debian/Ubuntu:
 
-    sudo apt install pkg-config libdav1d-dev cmake make nasm g++
+    sudo apt install gcc pkg-config libdav1d-dev
     cargo build --release
     ./target/release/pxlv [DIR | FILE]
 
@@ -143,6 +142,6 @@ Release downloads for macOS (Apple Silicon) contain `pxlv.app`; it is not
 notarized, so remove the quarantine flag after a browser download
 (`xattr -dr com.apple.quarantine pxlv.app`). To build, with Homebrew:
 
-    brew install dav1d pkgconf cmake
+    brew install dav1d pkgconf
     cargo build --release
 
