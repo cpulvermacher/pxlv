@@ -196,11 +196,7 @@ pub const SECTIONS: &[Section] = &[
                 &[(COMMAND, Key::A)],
             ),
         ],
-        extra: &[
-            ("Right-click in grid", "Edit menu"),
-            ("Right-click in tree", "Rename that folder"),
-            ("Drag thumbnails onto a folder", "Move there"),
-        ],
+        extra: &[],
     },
     Section {
         title: "View",
@@ -222,7 +218,7 @@ pub const SECTIONS: &[Section] = &[
                 &[(NONE, Key::Enter), (NONE, Key::F11)],
             ),
         ],
-        extra: &[("Double-click a thumbnail", "Fullscreen")],
+        extra: &[],
     },
     Section {
         title: "Sort",
@@ -294,18 +290,6 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Folder tree",
-        menu: None,
-        commands: &[],
-        extra: &[
-            ("Tab", "Switch between images and folder tree"),
-            ("Up / Down, PgUp / PgDn, Home / End", "Move in the tree"),
-            ("Right / Left", "Expand / collapse, or go to the parent"),
-            ("Enter", "Open the folder"),
-            ("Esc", "Back to the images"),
-        ],
-    },
-    Section {
         title: "Zoom",
         menu: None,
         commands: &[
@@ -327,7 +311,13 @@ pub const SECTIONS: &[Section] = &[
             ),
             direct(Cmd::ZoomOut, "Zoom out", &[(NONE, Key::Minus)]),
         ],
-        extra: &[("Ctrl+wheel, pinch", "Zoom; drag to pan")],
+        extra: &[
+            ("Ctrl+wheel, pinch", "Zoom; drag to pan"),
+            (
+                "Ctrl++ / Ctrl+- / Ctrl+0",
+                "Interface size: larger, smaller, reset",
+            ),
+        ],
     },
     Section {
         title: "Selection",
@@ -352,6 +342,31 @@ pub const SECTIONS: &[Section] = &[
                 "Extend the selection (arrows, PgUp / PgDn, Home / End)",
             ),
             ("Ctrl+arrows", "Move without changing the selection"),
+        ],
+    },
+    Section {
+        title: "Folder tree",
+        menu: None,
+        commands: &[],
+        extra: &[
+            ("Alt+Up / Alt+Down", "Previous / next folder"),
+            ("Alt+Left", "Up to parent folder"),
+            ("Tab", "Switch between images and folder tree"),
+            ("Up / Down, PgUp / PgDn, Home / End", "Move in the tree"),
+            ("Right / Left", "Expand / collapse, or go to the parent"),
+            ("Enter", "Open the folder"),
+            ("Esc", "Back to the images"),
+        ],
+    },
+    Section {
+        title: "Mouse",
+        menu: None,
+        commands: &[],
+        extra: &[
+            ("Double-click a thumbnail", "Fullscreen"),
+            ("Right-click in grid", "Edit menu"),
+            ("Right-click in tree", "Rename that folder"),
+            ("Drag thumbnails onto a folder", "Move there"),
         ],
     },
 ];
