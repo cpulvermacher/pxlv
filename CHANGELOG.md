@@ -1,5 +1,9 @@
 # Change Log
 
+## [Unreleased]
+- Folder tree by keyboard: Tab switches between images and tree
+- `Alt+Left` / `Alt+Right` open the previous / next folder in the tree
+
 ## [0.19.3]
 - Faster scrolling with touchpad (now also coasts on Wayland) and in the folder tree, with a scroll speed setting
 

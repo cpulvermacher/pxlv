@@ -24,6 +24,8 @@ pub enum Cmd {
     SortAsc,
     SortDesc,
     Parent,
+    PrevDir,
+    NextDir,
     RecentDirs,
     EditPath,
     Rescan,
@@ -243,6 +245,18 @@ pub const SECTIONS: &[Section] = &[
                 (NONE, Key::U),
                 &[(Modifiers::ALT, Key::ArrowUp)],
             ),
+            entry(
+                Cmd::PrevDir,
+                "Previous folder in the tree",
+                (NONE, Key::P),
+                &[(Modifiers::ALT, Key::ArrowLeft)],
+            ),
+            entry(
+                Cmd::NextDir,
+                "Next folder in the tree",
+                (NONE, Key::N),
+                &[(Modifiers::ALT, Key::ArrowRight)],
+            ),
             entry(Cmd::RecentDirs, "Recent folders…", (NONE, Key::R), &[]),
             entry(
                 Cmd::EditPath,
@@ -277,6 +291,18 @@ pub const SECTIONS: &[Section] = &[
                 "Space / Shift+Space",
                 "Next / previous image in stream mode",
             ),
+        ],
+    },
+    Section {
+        title: "Folder tree",
+        menu: None,
+        commands: &[],
+        extra: &[
+            ("Tab", "Switch between images and folder tree"),
+            ("Up / Down, PgUp / PgDn, Home / End", "Move in the tree"),
+            ("Right / Left", "Expand / collapse, or go to the parent"),
+            ("Enter", "Open the folder"),
+            ("Esc", "Back to the images"),
         ],
     },
     Section {

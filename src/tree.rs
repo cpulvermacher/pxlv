@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
-use egui::{ColorImage, Sense, TextureHandle, TextureOptions, Ui, Vec2};
+use egui::{ColorImage, Key, Sense, TextureHandle, TextureOptions, Ui, Vec2};
 
 use crate::decode;
 use crate::fileops::DragFiles;
@@ -118,6 +118,13 @@ struct Node {
     loading: bool,
 }
 
+impl Node {
+    /// False only once it is known to have none.
+    fn has_children(&self) -> bool {
+        self.children.as_ref().is_none_or(|c| !c.is_empty())
+    }
+}
+
 pub struct DirTree {
     nodes: Vec<Node>,
     tx: Sender<(usize, Vec<(String, PathBuf)>)>,
@@ -132,6 +139,14 @@ pub struct DirTree {
     /// Directory just clicked in the tree: it is visible, so `reveal` must
     /// not re-centre the view (rows would jump under the pointer).
     clicked: Option<PathBuf>,
+    /// Folder the keyboard is on (shown while the tree has the keyboard), and
+    /// its row, or that of its closest visible parent.
+    cursor: PathBuf,
+    cursor_row: usize,
+    /// Scroll just enough to show the cursor.
+    show_cursor: bool,
+    /// Rows that fit in the view.
+    page: usize,
     pub show_hidden: bool,
     sort: Sort,
     ctx: egui::Context,
@@ -158,6 +173,10 @@ impl DirTree {
             selected: None,
             scroll_to_selected: false,
             clicked: None,
+            cursor: PathBuf::from("/"),
+            cursor_row: 0,
+            show_cursor: false,
+            page: 1,
             show_hidden: false,
             sort: Sort::default(),
             thumbs: DirThumbs::new(&ctx, thumb_cache),
@@ -223,6 +242,108 @@ impl DirTree {
         self.reveal = Some(path.to_path_buf());
         self.scroll_to_selected = self.clicked.take().as_deref() != Some(path);
         self.advance_reveal();
+        self.set_cursor(path.to_path_buf());
+    }
+
+    fn set_cursor(&mut self, path: PathBuf) {
+        self.cursor = path;
+        self.cursor_row = self.row_of(&self.cursor);
+    }
+
+    /// Row of `path`, or of its closest visible parent.
+    fn row_of(&self, path: &Path) -> usize {
+        let mut id = 0;
+        while self.nodes[id].path != path && self.nodes[id].expanded {
+            let mut children = self.nodes[id].children.iter().flatten();
+            match children.find(|&&c| path.starts_with(&self.nodes[c].path)) {
+                Some(&c) => id = c,
+                None => break,
+            }
+        }
+        self.rows.iter().position(|r| r.0 == id).unwrap_or(0)
+    }
+
+    /// Put the cursor on the open folder.
+    pub fn cursor_to_selected(&mut self) {
+        if let Some(p) = self.selected.clone() {
+            self.set_cursor(p);
+            self.show_cursor = true;
+        }
+    }
+
+    /// Move the cursor, expand or collapse its folder; Enter returns the
+    /// folder to open.
+    pub fn key(&mut self, key: Key) -> Option<PathBuf> {
+        if self.dirty {
+            self.rebuild_rows();
+        }
+        let last = self.rows.len().checked_sub(1)?;
+        let row = self.cursor_row;
+        let (id, depth) = self.rows[row];
+        let node = &self.nodes[id];
+        let to = match key {
+            Key::ArrowUp => row.saturating_sub(1),
+            Key::ArrowDown => row + 1,
+            Key::PageUp => row.saturating_sub(self.page),
+            Key::PageDown => row + self.page,
+            Key::Home => 0,
+            Key::End => last,
+            Key::ArrowLeft if node.expanded && node.has_children() => {
+                self.nodes[id].expanded = false;
+                self.dirty = true;
+                row
+            }
+            Key::ArrowLeft => {
+                let parent = self.rows[..row].iter().rposition(|r| r.1 < depth);
+                parent.unwrap_or(row)
+            }
+            Key::ArrowRight if !node.expanded => {
+                self.expand(id);
+                row
+            }
+            Key::ArrowRight if node.has_children() => row + 1,
+            Key::Enter => {
+                let path = node.path.clone();
+                // Visible already: don't re-centre the view.
+                self.clicked = Some(path.clone());
+                return Some(path);
+            }
+            _ => row,
+        };
+        self.cursor_row = to.min(last);
+        self.cursor = self.nodes[self.rows[self.cursor_row].0].path.clone();
+        self.show_cursor = true;
+        None
+    }
+
+    /// The folder above (-1) or below (1) the open one in the tree. `Err`
+    /// while subfolders are still being listed.
+    pub fn neighbour(&mut self, step: isize) -> Result<Option<PathBuf>, ()> {
+        self.poll();
+        if self.dirty {
+            self.rebuild_rows();
+        }
+        let Some(selected) = &self.selected else {
+            return Ok(None);
+        };
+        let row = self.row_of(selected);
+        let node = &self.nodes[self.rows[row].0];
+        if self.reveal.is_some() || node.loading {
+            return Err(());
+        }
+        let to = if step < 0 && node.path != *selected {
+            Some(row) // the closest visible parent
+        } else {
+            row.checked_add_signed(step)
+        };
+        let path = to
+            .and_then(|r| self.rows.get(r))
+            .map(|r| self.nodes[r.0].path.clone());
+        if path.is_some() {
+            self.clicked.clone_from(&path);
+            self.show_cursor = true;
+        }
+        Ok(path)
     }
 
     fn advance_reveal(&mut self) {
@@ -332,6 +453,17 @@ impl DirTree {
             }
         }
         self.dirty = false;
+        self.cursor_row = self.row_of(&self.cursor);
+    }
+
+    #[cfg(test)]
+    pub fn cursor(&self) -> &Path {
+        &self.nodes[self.rows[self.cursor_row].0].path
+    }
+
+    #[cfg(test)]
+    pub fn is_listed(&self) -> bool {
+        self.reveal.is_none() && !self.nodes.iter().any(|n| n.loading)
     }
 
     /// Whether the folder's thumbnail is loaded (tests).
@@ -340,8 +472,8 @@ impl DirTree {
         self.thumbs.get(path_key(dir)).is_some()
     }
 
-    /// Draw the tree.
-    pub fn ui(&mut self, ui: &mut Ui) -> TreeOut {
+    /// Draw the tree. `focused`: it has the keyboard (see `key`).
+    pub fn ui(&mut self, ui: &mut Ui, focused: bool) -> TreeOut {
         self.poll();
         self.thumbs.poll(ui.ctx());
         if self.dirty {
@@ -371,8 +503,20 @@ impl DirTree {
             }
             self.scroll_to_selected = false;
         }
+        let pitch = row_h + ui.spacing().item_spacing.y;
+        self.page = ((ui.available_height() / pitch) as usize).max(1);
+        let show_cursor = std::mem::take(&mut self.show_cursor);
         sa.show_rows(ui, row_h, self.rows.len(), |ui, range| {
-            for &(id, depth) in &self.rows[range] {
+            if show_cursor {
+                let y = ui.cursor().top() + (self.cursor_row as f32 - range.start as f32) * pitch;
+                ui.scroll_to_rect_animation(
+                    egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), y..=y + row_h),
+                    None,
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            let first = range.start;
+            for (i, &(id, depth)) in self.rows[range].iter().enumerate() {
                 let n = &self.nodes[id];
                 let is_sel = self.selected.as_deref() == Some(n.path.as_path());
                 let (rect, resp) = ui.allocate_exact_size(
@@ -389,11 +533,14 @@ impl DirTree {
                 } else if resp.hovered() {
                     painter.rect_filled(rect, 2.0, vis.widgets.hovered.bg_fill);
                 }
+                if focused && first + i == self.cursor_row {
+                    let stroke = egui::Stroke::new(2.0_f32, vis.selection.stroke.color);
+                    painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+                }
                 let x0 = rect.left() + 4.0 + depth as f32 * 14.0;
                 let arrow_rect =
                     egui::Rect::from_min_size(egui::pos2(x0, rect.top()), Vec2::new(14.0, row_h));
-                let has_kids = n.children.as_ref().is_none_or(|c| !c.is_empty());
-                if has_kids {
+                if n.has_children() {
                     let c = arrow_rect.center();
                     let col = if n.loading {
                         vis.weak_text_color()
