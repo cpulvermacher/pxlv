@@ -1,13 +1,13 @@
 # Change Log
 
 ## [0.19.4]
-- Fix opening an image by relative path (`pxlv image.jpg`)
-- The window title shows the current file and its folder
-- Fix a crash on broken GIFs with a width or height of 0
 - Folder tree by keyboard: Tab switches between images and tree
 - `Alt+Up` / `Alt+Down` open the previous / next folder in the tree; the parent folder is now `Alt+Left` (was `Alt+Up`)
-- The mouse pointer is hidden in fullscreen after 1 s without movement
+- Fix opening an image by relative path (`pxlv image.jpg`)
+- Show current file and folder in window title
 - Shorter shortcuts dialog: mostly lists keys that the menus don't show, now including the interface size (`Ctrl++`, `Ctrl+-`, `Ctrl+0`)
+- Hide mouse pointer in fullscreen after 1 s without movement
+- Fix a crash on broken GIFs with a width or height of 0
 
 ## [0.19.3]
 - Faster scrolling with touchpad (now also coasts on Wayland) and in the folder tree, with a scroll speed setting
