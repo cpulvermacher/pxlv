@@ -262,6 +262,9 @@ fn decode_oriented(data: &[u8], target: Target) -> Result<(RgbaImage, (u32, u32)
         let orig = img.dimensions();
         (img, orig, o)
     };
+    if orig.0 == 0 || orig.1 == 0 {
+        return Err("image is empty".into()); // GIF headers can say so
+    }
     if orientation == Orientation::NoTransforms {
         return Ok((img, orig));
     }
@@ -573,6 +576,16 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn rejects_empty_gif() {
+        for size in [6, 8] {
+            let mut data = gif(&[(50, 100), (150, 100)]);
+            data[size..size + 2].fill(0); // width, height
+            assert!(decode_thumbnail(&data, 128).is_err());
+            assert!(decode_view(&data, 16384, Target::Full).is_err());
+        }
     }
 
     #[test]

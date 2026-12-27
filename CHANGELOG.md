@@ -1,5 +1,8 @@
 # Change Log
 
+## [0.19.4]
+- Fix a crash on broken GIFs with a width or height of 0
+
 ## [0.19.3]
 - Faster scrolling with touchpad (now also coasts on Wayland) and in the folder tree, with a scroll speed setting
 
