@@ -135,32 +135,122 @@ const fn direct(cmd: Cmd, label: &'static str, direct: &'static [Shortcut]) -> C
     }
 }
 
+/// In the order of the help dialog: first what the menus don't show.
 pub const SECTIONS: &[Section] = &[
     Section {
-        title: "File",
-        menu: Some(Menu::File),
-        commands: &[
-            entry(
-                Cmd::Settings,
-                "Settings…",
-                (NONE, Key::S),
-                &[(COMMAND, Key::Comma)],
+        title: "Navigation",
+        menu: None,
+        commands: &[],
+        extra: &[
+            ("Right / Space / F2", "Next image"),
+            ("Left / Backspace / F1", "Previous image"),
+            (
+                "Click / right-click on image",
+                "Next / previous image (single mode)",
             ),
-            entry(
-                Cmd::Help,
-                "Keyboard shortcuts…",
-                (NONE, Key::H),
-                &[(NONE, Key::Questionmark)],
+            (
+                "Up / Down, PgUp / PgDn",
+                "Move by grid row / page (single mode)",
             ),
-            entry(
-                Cmd::Rescan,
-                "Rescan folder",
-                (NONE, Key::R),
-                &[(NONE, Key::F5)],
+            ("Home / End", "First / last image"),
+            (
+                "Mouse wheel over image",
+                "Next / previous (single mode), scroll (stream)",
             ),
-            entry(Cmd::Quit, "Quit", (NONE, Key::Q), &[(COMMAND, Key::Q)]),
+            (
+                "Space / Shift+Space",
+                "Next / previous image in stream mode",
+            ),
         ],
-        extra: &[],
+    },
+    Section {
+        title: "Zoom",
+        menu: None,
+        commands: &[
+            direct(
+                Cmd::Fit,
+                "Fit; again: also enlarge small images",
+                &[(NONE, Key::Z)],
+            ),
+            direct(Cmd::ZoomActual, "100 %", &[(NONE, Key::Num1)]),
+            direct(
+                Cmd::FitWidth,
+                "Fit to width; wheel / Space scroll through tall images first",
+                &[(NONE, Key::W)],
+            ),
+            direct(
+                Cmd::ZoomIn,
+                "Zoom in",
+                &[(NONE, Key::Plus), (NONE, Key::Equals)],
+            ),
+            direct(Cmd::ZoomOut, "Zoom out", &[(NONE, Key::Minus)]),
+        ],
+        extra: &[
+            ("Ctrl+wheel, pinch", "Zoom; drag to pan"),
+            (
+                "Ctrl++ / Ctrl+- / Ctrl+0",
+                "Interface size: larger, smaller, reset",
+            ),
+        ],
+    },
+    Section {
+        title: "Selection",
+        menu: None,
+        commands: &[
+            direct(
+                Cmd::ToggleMark,
+                "Select / unselect the current file",
+                // The real Ctrl key on macOS too: Cmd+Space is Spotlight.
+                &[(Modifiers::CTRL, Key::Space)],
+            ),
+            direct(
+                Cmd::Escape,
+                "Leave fullscreen, clear selection",
+                &[(NONE, Key::Escape)],
+            ),
+        ],
+        extra: &[
+            ("Ctrl+click, Shift+click", "Select multiple files / a range"),
+            (
+                "Shift+navigation keys",
+                "Extend the selection (arrows, PgUp / PgDn, Home / End)",
+            ),
+            ("Ctrl+arrows", "Move without changing the selection"),
+        ],
+    },
+    Section {
+        title: "Folder tree",
+        menu: None,
+        commands: &[],
+        extra: &[
+            ("Tab", "Switch between images and folder tree"),
+            ("Up / Down, PgUp / PgDn, Home / End", "Move in the tree"),
+            ("Right / Left", "Expand / collapse, or go to the parent"),
+            ("Enter", "Open the folder"),
+            ("Esc", "Back to the images"),
+        ],
+    },
+    Section {
+        title: "View",
+        menu: Some(Menu::View),
+        commands: &[
+            entry(Cmd::Stream, "Stream of images", (NONE, Key::S), &[]),
+            entry(
+                Cmd::Recursive,
+                "Recursive (include subfolders)",
+                (NONE, Key::R),
+                &[],
+            ),
+            entry(Cmd::Hidden, "Hidden files", (NONE, Key::H), &[]),
+            entry(Cmd::Info, "Info overlay", (NONE, Key::I), &[]),
+            entry(
+                Cmd::Fullscreen,
+                "Fullscreen",
+                (NONE, Key::F),
+                &[(NONE, Key::Enter), (NONE, Key::F11)],
+            ),
+        ],
+        extra: &[("Double-click a thumbnail", "Fullscreen")],
     },
     Section {
         title: "Edit",
@@ -203,39 +293,6 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "View",
-        menu: Some(Menu::View),
-        commands: &[
-            entry(Cmd::Stream, "Stream of images", (NONE, Key::S), &[]),
-            entry(
-                Cmd::Recursive,
-                "Recursive (include subfolders)",
-                (NONE, Key::R),
-                &[],
-            ),
-            entry(Cmd::Hidden, "Hidden files", (NONE, Key::H), &[]),
-            entry(Cmd::Info, "Info overlay", (NONE, Key::I), &[]),
-            entry(
-                Cmd::Fullscreen,
-                "Fullscreen",
-                (NONE, Key::F),
-                &[(NONE, Key::Enter), (NONE, Key::F11)],
-            ),
-        ],
-        extra: &[("Double-click a thumbnail", "Fullscreen")],
-    },
-    Section {
-        title: "Sort",
-        menu: Some(Menu::Sort),
-        commands: &[
-            entry(Cmd::SortName, "By name", (NONE, Key::N), &[]),
-            entry(Cmd::SortDate, "By date modified", (NONE, Key::D), &[]),
-            entry(Cmd::SortAsc, "Ascending", (NONE, Key::A), &[]),
-            entry(Cmd::SortDesc, "Descending", (NONE, Key::Z), &[]),
-        ],
-        extra: &[],
-    },
-    Section {
         title: "Go",
         menu: Some(Menu::Go),
         commands: &[
@@ -268,91 +325,41 @@ pub const SECTIONS: &[Section] = &[
         extra: &[],
     },
     Section {
-        title: "Navigation",
-        menu: None,
-        commands: &[],
-        extra: &[
-            ("Right / Space / F2", "Next image"),
-            ("Left / Backspace / F1", "Previous image"),
-            (
-                "Click / right-click on image",
-                "Next / previous image (single mode)",
-            ),
-            (
-                "Up / Down, PgUp / PgDn",
-                "Move by grid row / page (single mode)",
-            ),
-            ("Home / End", "First / last image"),
-            (
-                "Mouse wheel over image",
-                "Next / previous (single mode), scroll (stream)",
-            ),
-            (
-                "Space / Shift+Space",
-                "Next / previous image in stream mode",
-            ),
-        ],
-    },
-    Section {
-        title: "Folder tree",
-        menu: None,
-        commands: &[],
-        extra: &[
-            ("Tab", "Switch between images and folder tree"),
-            ("Up / Down, PgUp / PgDn, Home / End", "Move in the tree"),
-            ("Right / Left", "Expand / collapse, or go to the parent"),
-            ("Enter", "Open the folder"),
-            ("Esc", "Back to the images"),
-        ],
-    },
-    Section {
-        title: "Zoom",
-        menu: None,
+        title: "Sort",
+        menu: Some(Menu::Sort),
         commands: &[
-            direct(
-                Cmd::Fit,
-                "Fit; again: also enlarge small images",
-                &[(NONE, Key::Z)],
-            ),
-            direct(Cmd::ZoomActual, "100 %", &[(NONE, Key::Num1)]),
-            direct(
-                Cmd::FitWidth,
-                "Fit to width; wheel / Space scroll through tall images first",
-                &[(NONE, Key::W)],
-            ),
-            direct(
-                Cmd::ZoomIn,
-                "Zoom in",
-                &[(NONE, Key::Plus), (NONE, Key::Equals)],
-            ),
-            direct(Cmd::ZoomOut, "Zoom out", &[(NONE, Key::Minus)]),
+            entry(Cmd::SortName, "By name", (NONE, Key::N), &[]),
+            entry(Cmd::SortDate, "By date modified", (NONE, Key::D), &[]),
+            entry(Cmd::SortAsc, "Ascending", (NONE, Key::A), &[]),
+            entry(Cmd::SortDesc, "Descending", (NONE, Key::Z), &[]),
         ],
-        extra: &[("Ctrl+wheel, pinch", "Zoom; drag to pan")],
+        extra: &[],
     },
     Section {
-        title: "Selection",
-        menu: None,
+        title: "File",
+        menu: Some(Menu::File),
         commands: &[
-            direct(
-                Cmd::ToggleMark,
-                "Select / unselect the current file",
-                // The real Ctrl key on macOS too: Cmd+Space is Spotlight.
-                &[(Modifiers::CTRL, Key::Space)],
+            entry(
+                Cmd::Settings,
+                "Settings…",
+                (NONE, Key::S),
+                &[(COMMAND, Key::Comma)],
             ),
-            direct(
-                Cmd::Escape,
-                "Leave fullscreen, clear selection",
-                &[(NONE, Key::Escape)],
+            entry(
+                Cmd::Help,
+                "Keyboard shortcuts…",
+                (NONE, Key::H),
+                &[(NONE, Key::Questionmark)],
             ),
+            entry(
+                Cmd::Rescan,
+                "Rescan folder",
+                (NONE, Key::R),
+                &[(NONE, Key::F5)],
+            ),
+            entry(Cmd::Quit, "Quit", (NONE, Key::Q), &[(COMMAND, Key::Q)]),
         ],
-        extra: &[
-            ("Ctrl+click, Shift+click", "Select multiple files / a range"),
-            (
-                "Shift+navigation keys",
-                "Extend the selection (arrows, PgUp / PgDn, Home / End)",
-            ),
-            ("Ctrl+arrows", "Move without changing the selection"),
-        ],
+        extra: &[],
     },
 ];
 

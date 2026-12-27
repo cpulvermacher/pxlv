@@ -2104,6 +2104,20 @@ impl App {
         }
     }
 
+    /// In fullscreen, hide the mouse pointer once it has been still.
+    fn hide_pointer(&self, ctx: &egui::Context) {
+        const AFTER: f32 = 1.0;
+        if !self.fullscreen || !matches!(self.dialog, Dialog::None) || Popup::is_any_open(ctx) {
+            return;
+        }
+        let still = ctx.input(|i| i.pointer.time_since_last_movement());
+        if still >= AFTER {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f32(AFTER - still));
+        }
+    }
+
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         self.fullscreen = on;
         self.tree_focus = false;
@@ -2917,6 +2931,7 @@ impl App {
             );
         }
         self.dialogs(&ctx);
+        self.hide_pointer(&ctx);
         self.update_title(&ctx);
     }
 }

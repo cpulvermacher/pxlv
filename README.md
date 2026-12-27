@@ -78,6 +78,7 @@ commands also have a direct key.
 | `W` | fit to width; wheel / Space scroll through tall images before moving to the next |
 | `+`, `=` | zoom in, also in stream mode (or Ctrl+wheel, touchpad pinch; drag to pan) |
 | `-` | zoom out |
+| `Ctrl++`, `Ctrl+-`, `Ctrl+0` | interface size: larger, smaller, reset |
 | Ctrl+click, Shift+click | select multiple files / a range |
 | Shift+arrows / PgUp / PgDn / Home / End | extend the selection from the anchor |
 | Ctrl+arrows | move without changing the selection |

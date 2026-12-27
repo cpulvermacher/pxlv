@@ -837,6 +837,37 @@ fn tab_does_nothing_in_fullscreen_and_completes_paths() {
 }
 
 #[test]
+fn fullscreen_hides_still_pointer() {
+    let f = Fixture::new("pointer");
+    let mut h = f.harness(f.dir(), Settings::default());
+    let hidden =
+        |h: &Harness<'_, App>| h.output().platform_output.cursor_icon == egui::CursorIcon::None;
+    let still = |h: &mut Harness<'_, App>| {
+        let t = h.ctx.input(|i| i.time);
+        while h.ctx.input(|i| i.time) < t + 1.5 {
+            h.step();
+        }
+    };
+    h.hover_at(egui::pos2(800.0, 400.0));
+    still(&mut h);
+    assert!(!hidden(&h));
+
+    press(&mut h, Key::F11);
+    still(&mut h);
+    assert!(hidden(&h));
+    h.hover_at(egui::pos2(810.0, 400.0));
+    h.step();
+    assert!(!hidden(&h));
+    still(&mut h);
+    assert!(hidden(&h));
+
+    // Visible while there is something to click.
+    press(&mut h, Key::E);
+    h.step();
+    assert!(!hidden(&h));
+}
+
+#[test]
 fn alt_up_down_step_through_folders() {
     let f = tree_fixture("dir-step");
     let mut h = f.harness(f.dir(), Settings::default());
