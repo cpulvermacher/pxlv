@@ -1217,6 +1217,55 @@ fn mouse_wheel_scrolls_stream_and_thumbnails() {
 }
 
 #[test]
+fn keys_and_pinch_stop_coasting() {
+    let f = Fixture::new("coast");
+    let mut h = large_stream(&f);
+    let frame = |h: &mut Harness<'_, App>| {
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 1.0 / 60.0);
+        h.step();
+    };
+    let swipe = |h: &mut Harness<'_, App>| {
+        h.event(egui::Event::PointerMoved(egui::pos2(1000.0, 500.0)));
+        h.step();
+        for (y, phase) in [
+            (-10.0, egui::TouchPhase::Start),
+            (-10.0, egui::TouchPhase::Move),
+            (-10.0, egui::TouchPhase::Move),
+            (0.0, egui::TouchPhase::End),
+        ] {
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, y),
+                phase,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            });
+            frame(h);
+        }
+        let before = h.state().viewer.offset;
+        frame(h);
+        assert!(h.state().viewer.offset > before, "coasting");
+    };
+
+    swipe(&mut h);
+    h.key_press(Key::Home);
+    for _ in 0..5 {
+        frame(&mut h);
+    }
+    assert_eq!(selected_name(h.state()), "a.jpg");
+    assert_eq!(h.state().viewer.offset, 0.0);
+
+    swipe(&mut h);
+    h.state_mut().viewer.pinch = Some((1.1, None));
+    frame(&mut h);
+    let after_pinch = h.state().viewer.offset;
+    for _ in 0..5 {
+        frame(&mut h);
+    }
+    assert_eq!(h.state().viewer.offset, after_pinch);
+}
+
+#[test]
 fn path_field_errors_and_home() {
     let f = Fixture::new("path-field");
     let mut h = f.harness(f.dir(), Settings::default());

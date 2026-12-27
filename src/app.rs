@@ -2637,11 +2637,15 @@ impl App {
         self.poll_changed(&ctx);
         self.thumbs.poll(&ctx);
         self.full.poll(&ctx);
+        let ppp = ctx.pixels_per_point();
+        #[cfg(target_os = "linux")]
+        if let Some(p) = &self.pinch {
+            self.viewer.pinch = p.take(ppp);
+        }
+        self.scroll.update(&ctx, self.viewer.pinch.is_some());
+        self.grid.touchpad = self.scroll.touchpad;
         self.handle_keys(&ctx);
         self.viewer.ignore_clicks = Popup::is_any_open(&ctx);
-        self.scroll.update(&ctx);
-        self.grid.touchpad = self.scroll.touchpad;
-        let ppp = ctx.pixels_per_point();
         self.thumbs
             .set_flavor(Flavor::for_pixels(self.thumb_pt * ppp));
 
@@ -2731,13 +2735,6 @@ impl App {
             }
             let area = ui.available_rect_before_wrap();
             let sel = (!listing.is_empty()).then_some(self.selected);
-            #[cfg(target_os = "linux")]
-            {
-                self.viewer.pinch = self
-                    .pinch
-                    .as_ref()
-                    .and_then(|p| p.take(ui.ctx().pixels_per_point()));
-            }
             let out = self
                 .viewer
                 .ui(ui, &listing, sel, &mut self.full, &mut self.thumbs);
