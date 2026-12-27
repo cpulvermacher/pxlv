@@ -1,6 +1,7 @@
-//! Keyboard shortcut overview (`?`), generated from the command table.
+//! Keyboard shortcut overview (`?`), generated from the command table. The
+//! menus show their own keys, so only the letters that open them are listed.
 
-use crate::commands::{SECTIONS, localize, shortcut_text};
+use crate::commands::{Menu, SECTIONS, localize, shortcut_text};
 
 pub fn ui(ui: &mut egui::Ui) {
     // One grid for all sections so the columns line up.
@@ -8,19 +9,11 @@ pub fn ui(ui: &mut egui::Ui) {
         .num_columns(2)
         .spacing([16.0, 4.0])
         .show(ui, |ui| {
-            for (i, s) in SECTIONS.iter().enumerate() {
-                if i > 0 {
-                    ui.end_row(); // blank line between sections
-                }
+            for s in SECTIONS.iter().filter(|s| s.menu.is_none()) {
                 ui.strong(s.title);
                 ui.end_row();
                 for c in s.commands {
-                    let keys: Vec<String> = s
-                        .menu
-                        .and_then(|m| c.sequence_text(m))
-                        .into_iter()
-                        .chain(c.direct.iter().map(|&d| shortcut_text(d)))
-                        .collect();
+                    let keys: Vec<String> = c.direct.iter().map(|&d| shortcut_text(d)).collect();
                     ui.monospace(keys.join(", "));
                     ui.label(c.label);
                     ui.end_row();
@@ -30,6 +23,15 @@ pub fn ui(ui: &mut egui::Ui) {
                     ui.label(*action);
                     ui.end_row();
                 }
+                ui.end_row(); // blank line between sections
+            }
+            ui.strong("Menus");
+            ui.weak("With or without Alt, then the key shown next to an entry");
+            ui.end_row();
+            for m in Menu::ALL {
+                ui.monospace(m.key().name());
+                ui.label(m.title());
+                ui.end_row();
             }
         });
 }

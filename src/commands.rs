@@ -135,8 +135,134 @@ const fn direct(cmd: Cmd, label: &'static str, direct: &'static [Shortcut]) -> C
     }
 }
 
-/// In the order of the help dialog: first what the menus don't show.
 pub const SECTIONS: &[Section] = &[
+    Section {
+        title: "File",
+        menu: Some(Menu::File),
+        commands: &[
+            entry(
+                Cmd::Settings,
+                "Settings…",
+                (NONE, Key::S),
+                &[(COMMAND, Key::Comma)],
+            ),
+            entry(
+                Cmd::Help,
+                "Keyboard shortcuts…",
+                (NONE, Key::H),
+                &[(NONE, Key::Questionmark)],
+            ),
+            entry(
+                Cmd::Rescan,
+                "Rescan folder",
+                (NONE, Key::R),
+                &[(NONE, Key::F5)],
+            ),
+            entry(Cmd::Quit, "Quit", (NONE, Key::Q), &[(COMMAND, Key::Q)]),
+        ],
+        extra: &[],
+    },
+    Section {
+        title: "Edit",
+        menu: Some(Menu::Edit),
+        commands: &[
+            entry(Cmd::Undo, "Undo", (NONE, Key::U), &[(COMMAND, Key::Z)]),
+            entry(Cmd::OpenWith, "Open with…", (NONE, Key::O), &[]),
+            entry(Cmd::MoveTo, "Move to folder…", (NONE, Key::M), &[]),
+            entry(Cmd::CopyTo, "Copy to folder…", (NONE, Key::C), &[]),
+            entry(Cmd::Rename, "Rename…", (NONE, Key::R), &[]),
+            entry(
+                Cmd::RenameDir,
+                "Rename current folder…",
+                (NONE, Key::F),
+                &[],
+            ),
+            entry(
+                Cmd::Trash,
+                "Move to trash",
+                (NONE, Key::T),
+                &[(NONE, Key::Delete)],
+            ),
+            entry(
+                Cmd::Delete,
+                "Delete permanently…",
+                (NONE, Key::D),
+                &[(SHIFT, Key::Delete)],
+            ),
+            entry(
+                Cmd::SelectAll,
+                "Select all",
+                (NONE, Key::A),
+                &[(COMMAND, Key::A)],
+            ),
+        ],
+        extra: &[],
+    },
+    Section {
+        title: "View",
+        menu: Some(Menu::View),
+        commands: &[
+            entry(Cmd::Stream, "Stream of images", (NONE, Key::S), &[]),
+            entry(
+                Cmd::Recursive,
+                "Recursive (include subfolders)",
+                (NONE, Key::R),
+                &[],
+            ),
+            entry(Cmd::Hidden, "Hidden files", (NONE, Key::H), &[]),
+            entry(Cmd::Info, "Info overlay", (NONE, Key::I), &[]),
+            entry(
+                Cmd::Fullscreen,
+                "Fullscreen",
+                (NONE, Key::F),
+                &[(NONE, Key::Enter), (NONE, Key::F11)],
+            ),
+        ],
+        extra: &[],
+    },
+    Section {
+        title: "Sort",
+        menu: Some(Menu::Sort),
+        commands: &[
+            entry(Cmd::SortName, "By name", (NONE, Key::N), &[]),
+            entry(Cmd::SortDate, "By date modified", (NONE, Key::D), &[]),
+            entry(Cmd::SortAsc, "Ascending", (NONE, Key::A), &[]),
+            entry(Cmd::SortDesc, "Descending", (NONE, Key::Z), &[]),
+        ],
+        extra: &[],
+    },
+    Section {
+        title: "Go",
+        menu: Some(Menu::Go),
+        commands: &[
+            entry(
+                Cmd::Parent,
+                "Up to parent folder",
+                (NONE, Key::U),
+                &[(Modifiers::ALT, Key::ArrowLeft)],
+            ),
+            entry(
+                Cmd::PrevDir,
+                "Previous folder in the tree",
+                (NONE, Key::P),
+                &[(Modifiers::ALT, Key::ArrowUp)],
+            ),
+            entry(
+                Cmd::NextDir,
+                "Next folder in the tree",
+                (NONE, Key::N),
+                &[(Modifiers::ALT, Key::ArrowDown)],
+            ),
+            entry(Cmd::RecentDirs, "Recent folders…", (NONE, Key::R), &[]),
+            entry(
+                Cmd::EditPath,
+                "Location",
+                (NONE, Key::L),
+                &[(COMMAND, Key::L)],
+            ),
+        ],
+        extra: &[],
+    },
     Section {
         title: "Navigation",
         menu: None,
@@ -231,135 +357,15 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "View",
-        menu: Some(Menu::View),
-        commands: &[
-            entry(Cmd::Stream, "Stream of images", (NONE, Key::S), &[]),
-            entry(
-                Cmd::Recursive,
-                "Recursive (include subfolders)",
-                (NONE, Key::R),
-                &[],
-            ),
-            entry(Cmd::Hidden, "Hidden files", (NONE, Key::H), &[]),
-            entry(Cmd::Info, "Info overlay", (NONE, Key::I), &[]),
-            entry(
-                Cmd::Fullscreen,
-                "Fullscreen",
-                (NONE, Key::F),
-                &[(NONE, Key::Enter), (NONE, Key::F11)],
-            ),
-        ],
-        extra: &[("Double-click a thumbnail", "Fullscreen")],
-    },
-    Section {
-        title: "Edit",
-        menu: Some(Menu::Edit),
-        commands: &[
-            entry(Cmd::Undo, "Undo", (NONE, Key::U), &[(COMMAND, Key::Z)]),
-            entry(Cmd::OpenWith, "Open with…", (NONE, Key::O), &[]),
-            entry(Cmd::MoveTo, "Move to folder…", (NONE, Key::M), &[]),
-            entry(Cmd::CopyTo, "Copy to folder…", (NONE, Key::C), &[]),
-            entry(Cmd::Rename, "Rename…", (NONE, Key::R), &[]),
-            entry(
-                Cmd::RenameDir,
-                "Rename current folder…",
-                (NONE, Key::F),
-                &[],
-            ),
-            entry(
-                Cmd::Trash,
-                "Move to trash",
-                (NONE, Key::T),
-                &[(NONE, Key::Delete)],
-            ),
-            entry(
-                Cmd::Delete,
-                "Delete permanently…",
-                (NONE, Key::D),
-                &[(SHIFT, Key::Delete)],
-            ),
-            entry(
-                Cmd::SelectAll,
-                "Select all",
-                (NONE, Key::A),
-                &[(COMMAND, Key::A)],
-            ),
-        ],
+        title: "Mouse",
+        menu: None,
+        commands: &[],
         extra: &[
+            ("Double-click a thumbnail", "Fullscreen"),
             ("Right-click in grid", "Edit menu"),
             ("Right-click in tree", "Rename that folder"),
             ("Drag thumbnails onto a folder", "Move there"),
         ],
-    },
-    Section {
-        title: "Go",
-        menu: Some(Menu::Go),
-        commands: &[
-            entry(
-                Cmd::Parent,
-                "Up to parent folder",
-                (NONE, Key::U),
-                &[(Modifiers::ALT, Key::ArrowLeft)],
-            ),
-            entry(
-                Cmd::PrevDir,
-                "Previous folder in the tree",
-                (NONE, Key::P),
-                &[(Modifiers::ALT, Key::ArrowUp)],
-            ),
-            entry(
-                Cmd::NextDir,
-                "Next folder in the tree",
-                (NONE, Key::N),
-                &[(Modifiers::ALT, Key::ArrowDown)],
-            ),
-            entry(Cmd::RecentDirs, "Recent folders…", (NONE, Key::R), &[]),
-            entry(
-                Cmd::EditPath,
-                "Location",
-                (NONE, Key::L),
-                &[(COMMAND, Key::L)],
-            ),
-        ],
-        extra: &[],
-    },
-    Section {
-        title: "Sort",
-        menu: Some(Menu::Sort),
-        commands: &[
-            entry(Cmd::SortName, "By name", (NONE, Key::N), &[]),
-            entry(Cmd::SortDate, "By date modified", (NONE, Key::D), &[]),
-            entry(Cmd::SortAsc, "Ascending", (NONE, Key::A), &[]),
-            entry(Cmd::SortDesc, "Descending", (NONE, Key::Z), &[]),
-        ],
-        extra: &[],
-    },
-    Section {
-        title: "File",
-        menu: Some(Menu::File),
-        commands: &[
-            entry(
-                Cmd::Settings,
-                "Settings…",
-                (NONE, Key::S),
-                &[(COMMAND, Key::Comma)],
-            ),
-            entry(
-                Cmd::Help,
-                "Keyboard shortcuts…",
-                (NONE, Key::H),
-                &[(NONE, Key::Questionmark)],
-            ),
-            entry(
-                Cmd::Rescan,
-                "Rescan folder",
-                (NONE, Key::R),
-                &[(NONE, Key::F5)],
-            ),
-            entry(Cmd::Quit, "Quit", (NONE, Key::Q), &[(COMMAND, Key::Q)]),
-        ],
-        extra: &[],
     },
 ];
 

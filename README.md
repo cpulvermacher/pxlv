@@ -37,7 +37,7 @@ commands also have a direct key.
 | Menu | Direct | Action |
 | --- | --- | --- |
 | `F` `S` | `Ctrl+,` | settings (light / dark theme, thumbnail size, scroll speed, thumbnail preview while an image loads) |
-| `F` `H` | `?` | show this list in the app (with the version; `pxlv --version` on the command line) |
+| `F` `H` | `?` | show the keys the menus don't list (with the version; `pxlv --version` on the command line) |
 | `F` `R` | `F5` | rescan |
 | `F` `Q` | `Ctrl+Q` | quit |
 | `E` `U` | `Ctrl+Z` | undo the last move, copy (copies go to the trash), trash or rename |

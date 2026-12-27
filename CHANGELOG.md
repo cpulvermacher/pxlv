@@ -7,7 +7,7 @@
 - Folder tree by keyboard: Tab switches between images and tree
 - `Alt+Up` / `Alt+Down` open the previous / next folder in the tree; the parent folder is now `Alt+Left` (was `Alt+Up`)
 - The mouse pointer is hidden in fullscreen after 1 s without movement
-- Shortcuts dialog: keys that aren't in the menus come first, and the keys for the interface size (`Ctrl++`, `Ctrl+-`, `Ctrl+0`) are listed
+- Shorter shortcuts dialog: only lists keys that the menus don't show, now including the interface size (`Ctrl++`, `Ctrl+-`, `Ctrl+0`)
 
 ## [0.19.3]
 - Faster scrolling with touchpad (now also coasts on Wayland) and in the folder tree, with a scroll speed setting
