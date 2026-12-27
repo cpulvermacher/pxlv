@@ -1,6 +1,7 @@
 # Change Log
 
 ## [0.19.4]
+- The window title shows the current file and its folder
 - Fix a crash on broken GIFs with a width or height of 0
 
 ## [0.19.3]
