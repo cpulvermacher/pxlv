@@ -1,5 +1,8 @@
 # Change Log
 
+## [Unreleased]
+- Fix opening an image by relative path (`pxlv image.jpg`)
+
 ## [0.19.3]
 - Faster scrolling with touchpad (now also coasts on Wayland) and in the folder tree, with a scroll speed setting
 

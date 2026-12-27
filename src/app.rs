@@ -309,6 +309,8 @@ impl App {
     ) -> Self {
         ctx.set_theme(settings.theme);
         let thumbs = ThumbStore::new(&ctx, thumb_cache);
+        // Listings have absolute paths, so a relative file would not be found.
+        let start = std::path::absolute(&start).unwrap_or(start);
         let (dir, select) = if start.is_file() {
             (
                 start

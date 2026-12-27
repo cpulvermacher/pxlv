@@ -153,6 +153,19 @@ fn opening_a_file_selects_it() {
 }
 
 #[test]
+fn opening_a_relative_path_selects_the_file() {
+    let f = Fixture::new("file-rel");
+    let cwd = std::env::current_dir().unwrap();
+    let up: PathBuf = cwd.iter().skip(1).map(|_| "..").collect();
+    let file = f.dir().join("d.jpg");
+    let h = f.harness(
+        up.join(file.strip_prefix("/").unwrap()),
+        Settings::default(),
+    );
+    assert_eq!(selected_name(h.state()), "d.jpg");
+}
+
+#[test]
 fn neighbours_are_preloaded() {
     let f = Fixture::new("prefetch");
     let mut h = f.harness(f.dir().join("c.jpg"), Settings::default());
