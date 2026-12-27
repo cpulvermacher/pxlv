@@ -824,21 +824,23 @@ fn tab_does_nothing_in_fullscreen_and_completes_paths() {
 }
 
 #[test]
-fn alt_left_right_step_through_folders() {
+fn alt_up_down_step_through_folders() {
     let f = tree_fixture("dir-step");
     let mut h = f.harness(f.dir(), Settings::default());
     for d in ["one", "one/deep", "sub", "two"] {
-        press_mod(&mut h, Modifiers::ALT, Key::ArrowRight);
+        press_mod(&mut h, Modifiers::ALT, Key::ArrowDown);
         wait_dir(&mut h, &f.dir().join(d));
     }
     // Also in fullscreen, where the tree isn't drawn.
     press(&mut h, Key::F11);
     for d in ["sub", "one/deep", "one", ""] {
-        press_mod(&mut h, Modifiers::ALT, Key::ArrowLeft);
+        press_mod(&mut h, Modifiers::ALT, Key::ArrowUp);
         wait_dir(&mut h, &f.dir().join(d).components().collect::<PathBuf>());
     }
-    press_mod(&mut h, Modifiers::ALT, Key::ArrowRight);
+    press_mod(&mut h, Modifiers::ALT, Key::ArrowDown);
     wait_dir(&mut h, &f.dir().join("one"));
+    press_mod(&mut h, Modifiers::ALT, Key::ArrowLeft);
+    wait_dir(&mut h, &f.dir());
     assert!(h.state().fullscreen);
 }
 

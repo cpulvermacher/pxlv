@@ -4,7 +4,7 @@
 - The window title shows the current file and its folder
 - Fix a crash on broken GIFs with a width or height of 0
 - Folder tree by keyboard: Tab switches between images and tree
-- `Alt+Left` / `Alt+Right` open the previous / next folder in the tree
+- `Alt+Up` / `Alt+Down` open the previous / next folder in the tree; the parent folder is now `Alt+Left` (was `Alt+Up`)
 
 ## [0.19.3]
 - Faster scrolling with touchpad (now also coasts on Wayland) and in the folder tree, with a scroll speed setting

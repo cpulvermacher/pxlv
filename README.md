@@ -58,9 +58,9 @@ commands also have a direct key.
 | `S` `D` | | sort by date modified |
 | `S` `A` | | ascending |
 | `S` `Z` | | descending |
-| `G` `U` | `Alt+Up` | up to parent folder |
-| `G` `P` | `Alt+Left` | previous folder in the tree |
-| `G` `N` | `Alt+Right` | next folder in the tree |
+| `G` `U` | `Alt+Left` | up to parent folder |
+| `G` `P` | `Alt+Up` | previous folder in the tree |
+| `G` `N` | `Alt+Down` | next folder in the tree |
 | `G` `R` | | recent folders (those that contained images; also ▾ next to the path) |
 | `G` `L` | `Ctrl+L` | location: type a path (Tab completes folder names, `~` is your home folder) |
 

@@ -243,19 +243,19 @@ pub const SECTIONS: &[Section] = &[
                 Cmd::Parent,
                 "Up to parent folder",
                 (NONE, Key::U),
-                &[(Modifiers::ALT, Key::ArrowUp)],
+                &[(Modifiers::ALT, Key::ArrowLeft)],
             ),
             entry(
                 Cmd::PrevDir,
                 "Previous folder in the tree",
                 (NONE, Key::P),
-                &[(Modifiers::ALT, Key::ArrowLeft)],
+                &[(Modifiers::ALT, Key::ArrowUp)],
             ),
             entry(
                 Cmd::NextDir,
                 "Next folder in the tree",
                 (NONE, Key::N),
-                &[(Modifiers::ALT, Key::ArrowRight)],
+                &[(Modifiers::ALT, Key::ArrowDown)],
             ),
             entry(Cmd::RecentDirs, "Recent folders…", (NONE, Key::R), &[]),
             entry(

@@ -2648,7 +2648,7 @@ fn recent_popup_id() -> egui::Id {
     egui::Id::unique("recent_dirs")
 }
 
-/// Tooltip text, e.g. "Parent folder (Alt+Up)".
+/// Tooltip text, e.g. "Parent folder (Alt+Left)".
 fn hint(cmd: Cmd) -> String {
     let c = commands::get(cmd);
     match c.direct_text() {
