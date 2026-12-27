@@ -1780,3 +1780,28 @@ fn results_for_the_old_file_are_dropped() {
         a.full.peek(key).is_some() && a.thumbs.peek(key).is_some()
     });
 }
+
+#[test]
+fn window_title_shows_file_and_folder() {
+    let f = Fixture::new("title");
+    let settings = Settings {
+        recursive: true,
+        ..Settings::default()
+    };
+    let mut h = f.harness(f.dir(), settings);
+    assert_eq!(h.state().title, "a.jpg – img – pxlv");
+    h.state_mut().select(1);
+    h.step();
+    assert_eq!(h.state().title, "b.jpg – img – pxlv");
+    let sent = &h.output().viewport_output[&egui::ViewportId::ROOT].commands;
+    let title = "b.jpg – img – pxlv".to_owned();
+    assert!(sent.contains(&egui::ViewportCommand::Title(title)));
+    // In a subfolder: the folder that contains the file.
+    press(&mut h, Key::End);
+    assert_eq!(h.state().title, "f.jpg – sub – pxlv");
+
+    std::fs::create_dir(f.root.join("empty")).unwrap();
+    h.state_mut().navigate(f.root.join("empty"), None);
+    wait(&mut h, "scan", |a| a.scan.is_none());
+    assert_eq!(h.state().title, "empty – pxlv");
+}

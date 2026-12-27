@@ -2,6 +2,7 @@
 
 ## [0.19.4]
 - Fix opening an image by relative path (`pxlv image.jpg`)
+- The window title shows the current file and its folder
 - Fix a crash on broken GIFs with a width or height of 0
 
 ## [0.19.3]
