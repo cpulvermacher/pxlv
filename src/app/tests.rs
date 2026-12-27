@@ -761,6 +761,102 @@ fn copy_never_overwrites() {
     assert!(m.error && m.text.contains("already exists"), "{}", m.text);
 }
 
+/// `img` with subfolders `one/deep`, `sub` and `two`, each with an image.
+fn tree_fixture(tag: &str) -> Fixture {
+    let f = Fixture::new(tag);
+    for d in ["one", "one/deep", "two"] {
+        std::fs::create_dir_all(f.dir().join(d)).unwrap();
+        write_jpeg(&f.dir().join(d).join("x.jpg"), 20, 20);
+    }
+    f
+}
+
+fn wait_dir(h: &mut Harness<'_, App>, dir: &Path) {
+    let what = format!("opening {}", dir.display());
+    wait(h, &what, |a| {
+        a.dir == dir && a.scan.is_none() && a.dir_step.is_none()
+    });
+}
+
+#[test]
+fn tab_moves_keyboard_to_tree_and_back() {
+    let f = tree_fixture("tree-keys");
+    let mut h = f.harness(f.dir(), Settings::default());
+    wait(&mut h, "tree", |a| a.tree.is_listed());
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(selected_name(h.state()), "b.jpg");
+
+    press(&mut h, Key::Tab);
+    assert!(h.state().tree_focus);
+    assert_eq!(h.ctx.memory(|m| m.focused()), None);
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Delete); // not the image
+    assert!(h.state().op.is_none());
+    assert_eq!(h.state().tree.cursor(), f.dir().join("one"));
+    assert_eq!(selected_name(h.state()), "b.jpg");
+
+    // Expand, into the subfolder, back to its parent, collapse.
+    press(&mut h, Key::ArrowRight);
+    wait(&mut h, "subfolders", |a| a.tree.is_listed());
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(h.state().tree.cursor(), f.dir().join("one/deep"));
+    press(&mut h, Key::ArrowLeft);
+    press(&mut h, Key::ArrowLeft);
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(h.state().tree.cursor(), f.dir().join("sub"));
+
+    press(&mut h, Key::Enter);
+    wait_dir(&mut h, &f.dir().join("sub"));
+    assert!(h.state().tree_focus && !h.state().fullscreen);
+
+    press(&mut h, Key::Escape);
+    assert!(!h.state().tree_focus);
+    press_mod(&mut h, Modifiers::SHIFT, Key::Tab);
+    assert!(h.state().tree_focus);
+    press(&mut h, Key::Tab);
+    assert!(!h.state().tree_focus);
+}
+
+#[test]
+fn tab_does_nothing_in_fullscreen_and_completes_paths() {
+    let f = Fixture::new("tab-other");
+    let mut h = f.harness(f.dir(), Settings::default());
+    press(&mut h, Key::F11);
+    press(&mut h, Key::Tab);
+    press(&mut h, Key::ArrowRight);
+    assert!(!h.state().tree_focus);
+    assert_eq!(selected_name(h.state()), "b.jpg");
+    press(&mut h, Key::F11);
+
+    // Out of the untouched path field, to the tree.
+    press_mod(&mut h, Modifiers::COMMAND, Key::L);
+    h.step();
+    assert!(h.ctx.text_edit_focused());
+    press(&mut h, Key::Tab);
+    assert!(h.state().tree_focus && !h.ctx.text_edit_focused());
+}
+
+#[test]
+fn alt_up_down_step_through_folders() {
+    let f = tree_fixture("dir-step");
+    let mut h = f.harness(f.dir(), Settings::default());
+    for d in ["one", "one/deep", "sub", "two"] {
+        press_mod(&mut h, Modifiers::ALT, Key::ArrowDown);
+        wait_dir(&mut h, &f.dir().join(d));
+    }
+    // Also in fullscreen, where the tree isn't drawn.
+    press(&mut h, Key::F11);
+    for d in ["sub", "one/deep", "one", ""] {
+        press_mod(&mut h, Modifiers::ALT, Key::ArrowUp);
+        wait_dir(&mut h, &f.dir().join(d).components().collect::<PathBuf>());
+    }
+    press_mod(&mut h, Modifiers::ALT, Key::ArrowDown);
+    wait_dir(&mut h, &f.dir().join("one"));
+    press_mod(&mut h, Modifiers::ALT, Key::ArrowLeft);
+    wait_dir(&mut h, &f.dir());
+    assert!(h.state().fullscreen);
+}
+
 #[test]
 fn tree_shows_folder_thumbnails() {
     let f = Fixture::new("dirthumbs");

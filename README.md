@@ -58,7 +58,9 @@ commands also have a direct key.
 | `S` `D` | | sort by date modified |
 | `S` `A` | | ascending |
 | `S` `Z` | | descending |
-| `G` `U` | `Alt+Up` | up to parent folder |
+| `G` `U` | `Alt+Left` | up to parent folder |
+| `G` `P` | `Alt+Up` | previous folder in the tree |
+| `G` `N` | `Alt+Down` | next folder in the tree |
 | `G` `R` | | recent folders (those that contained images; also ▾ next to the path) |
 | `G` `L` | `Ctrl+L` | location: type a path (Tab completes folder names, `~` is your home folder) |
 
@@ -69,6 +71,7 @@ commands also have a direct key.
 | Click / right-click on the image | next / previous image (single mode) |
 | Up / Down, PgUp / PgDn | move by grid row / page (single mode) |
 | Home / End | first / last image |
+| `Tab` | switch between the images and the folder tree (arrows move, expand and collapse, Enter opens, Esc returns) |
 | Mouse wheel over image | next / previous (single mode), scroll (stream) |
 | `Z` | fit to window (never above 100 %); press again to also enlarge small images, again to go back |
 | `1` | 100 % |

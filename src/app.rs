@@ -150,6 +150,10 @@ pub struct App {
     /// current marks over by path).
     want_marks: Option<Vec<PathBuf>>,
     tree: DirTree,
+    /// The folder tree has the keyboard, not the images (Tab).
+    tree_focus: bool,
+    /// Go to the previous (-1) or next (1) folder once the tree is listed.
+    dir_step: Option<isize>,
     thumbs: ThumbStore,
     full: FullStore,
     grid: GridState,
@@ -338,6 +342,8 @@ impl App {
             want_select: None,
             want_marks: None,
             tree: DirTree::new(ctx.clone(), thumbs.cache()),
+            tree_focus: false,
+            dir_step: None,
             thumbs,
             full: FullStore::new(&ctx, max_tex),
             grid: GridState::default(),
@@ -1732,6 +1738,8 @@ impl App {
                     self.navigate(p, None);
                 }
             }
+            Cmd::PrevDir => self.dir_step = Some(-1),
+            Cmd::NextDir => self.dir_step = Some(1),
             // The next two live in the toolbar, which fullscreen hides.
             Cmd::RecentDirs => {
                 if self.enabled(cmd) {
@@ -1769,6 +1777,80 @@ impl App {
             Cmd::Settings => self.dialog = Dialog::Settings,
             // A normal close, so eframe still saves the settings.
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    fn poll_dir_step(&mut self) {
+        let Some(step) = self.dir_step else { return };
+        let Ok(dir) = self.tree.neighbour(step) else {
+            return;
+        };
+        self.dir_step = None;
+        if let Some(dir) = dir {
+            self.navigate(dir, None);
+        }
+    }
+
+    /// Tab switches between the images and the folder tree; egui would move
+    /// the focus through all widgets.
+    fn handle_tab(&mut self, ctx: &egui::Context) {
+        // In the path field, Tab completes what was typed.
+        if ctx.text_edit_focused() && Path::new(&self.path_edit) != self.dir {
+            return;
+        }
+        // `consume_key` ignores extra Shift.
+        if !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+            return;
+        }
+        ctx.memory_mut(|m| {
+            m.move_focus(egui::FocusDirection::None);
+            m.stop_text_input();
+        });
+        self.tree_focus = !self.tree_focus && !self.fullscreen;
+        if self.tree_focus {
+            self.tree.cursor_to_selected();
+        }
+    }
+
+    /// Keys while the folder tree has the keyboard.
+    fn handle_tree_keys(&mut self, ctx: &egui::Context) {
+        let mut open = None;
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = e
+                else {
+                    return true;
+                };
+                match key {
+                    Key::Escape if self.tree_focus => self.tree_focus = false,
+                    _ if !self.tree_focus || modifiers.alt => return true,
+                    Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Home
+                    | Key::End
+                    | Key::Enter => {
+                        if modifiers.is_none() {
+                            open = self.tree.key(*key).or(open.take());
+                        }
+                    }
+                    // Would act on the image, not on the folder.
+                    Key::Delete => {}
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if let Some(dir) = open.filter(|d| *d != self.dir) {
+            self.navigate(dir, None);
         }
     }
 
@@ -1887,12 +1969,16 @@ impl App {
         let menu_open = Menu::ALL
             .iter()
             .any(|m| Popup::is_id_open(ctx, m.popup_id()));
+        if !Popup::is_any_open(ctx) {
+            self.handle_tab(ctx);
+        }
         if !menu_open && (ctx.egui_wants_keyboard_input() || Popup::is_any_open(ctx)) {
             return;
         }
         if self.handle_menu_keys(ctx) {
             return;
         }
+        self.handle_tree_keys(ctx);
         // Most specific modifiers first: egui's consume_key ignores extra
         // Shift/Alt, so a NONE pattern would also eat Shift+key.
         for extra_mods in [true, false] {
@@ -2020,6 +2106,7 @@ impl App {
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         self.fullscreen = on;
+        self.tree_focus = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
@@ -2563,7 +2650,7 @@ fn recent_popup_id() -> egui::Id {
     egui::Id::unique("recent_dirs")
 }
 
-/// Tooltip text, e.g. "Parent folder (Alt+Up)".
+/// Tooltip text, e.g. "Parent folder (Alt+Left)".
 fn hint(cmd: Cmd) -> String {
     let c = commands::get(cmd);
     match c.direct_text() {
@@ -2669,6 +2756,7 @@ impl App {
         self.scroll.update(&ctx, self.viewer.pinch.is_some());
         self.grid.touchpad = self.scroll.touchpad;
         self.handle_keys(&ctx);
+        self.poll_dir_step();
         self.viewer.ignore_clicks = Popup::is_any_open(&ctx);
         self.thumbs
             .set_flavor(Flavor::for_pixels(self.thumb_pt * ppp));
@@ -2693,7 +2781,13 @@ impl App {
                         .default_size(260.0)
                         .size_range(60.0..=4000.0)
                         .show(ui, |ui| {
-                            let out = self.tree.ui(ui);
+                            // Clicking elsewhere takes the keyboard back.
+                            let rect = ui.max_rect();
+                            self.tree_focus &= !ui.input(|i| {
+                                i.pointer.any_pressed()
+                                    && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))
+                            });
+                            let out = self.tree.ui(ui, self.tree_focus);
                             if let Some(dir) = out.clicked.filter(|d| *d != self.dir) {
                                 self.navigate(dir, None);
                             }
