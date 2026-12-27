@@ -1183,6 +1183,40 @@ fn stream_zooms_at_the_cursor_and_pans() {
 }
 
 #[test]
+fn mouse_wheel_scrolls_stream_and_thumbnails() {
+    let f = Fixture::new("wheel");
+    let mut h = large_stream(&f);
+    press(&mut h, Key::Num1);
+    h.state_mut().scroll.speed = 2.0;
+    let notch = |h: &mut Harness<'_, App>, pos| {
+        h.event(egui::Event::PointerMoved(pos));
+        h.step();
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        for _ in 0..30 {
+            h.step();
+        }
+    };
+    let before = h.state().viewer.offset;
+    notch(&mut h, egui::pos2(1000.0, 500.0));
+    let d = h.state().viewer.offset - before;
+    assert!((d - 240.0).abs() < 1.0, "{d}");
+
+    // Thumbnails: one row per notch at normal speed.
+    h.state_mut().scroll.speed = 1.0;
+    h.state_mut().thumb_pt = 300.0;
+    h.state_mut().grid.top_row = 0.0;
+    notch(&mut h, egui::pos2(100.0, 600.0));
+    let row = h.state().grid.top_row;
+    assert!((row - 1.0).abs() < 0.01, "{row}");
+}
+
+#[test]
 fn path_field_errors_and_home() {
     let f = Fixture::new("path-field");
     let mut h = f.harness(f.dir(), Settings::default());

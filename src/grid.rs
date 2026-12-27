@@ -9,6 +9,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, v
 
 use crate::marks::Marks;
 use crate::scan::Listing;
+use crate::scroll::NOTCH;
 use crate::store::{ThumbStore, key_for};
 
 #[derive(Default)]
@@ -18,6 +19,8 @@ pub struct GridState {
     pub ensure_visible: Option<usize>,
     scrollbar_grab: Option<f32>,
     pub cols: usize,
+    /// Scrolling with a touchpad, not a mouse wheel.
+    pub touchpad: bool,
 }
 
 pub struct GridOut {
@@ -64,10 +67,9 @@ pub fn grid_ui(
     // --- input: wheel scrolling
     if resp.hovered() || ui.rect_contains_pointer(full) {
         // One mouse-wheel notch scrolls one row.
-        let d = wheel_delta(ui, cell.y).y;
-        if d != 0.0 {
-            st.top_row -= d as f64 / cell.y as f64;
-        }
+        let row = if st.touchpad { cell.y } else { NOTCH };
+        let d = ui.input(|i| i.smooth_scroll_delta.y);
+        st.top_row -= d as f64 / row as f64;
     }
     if let Some(i) = st.ensure_visible.take() {
         let r = (i / cols) as f64;
@@ -254,15 +256,4 @@ pub fn grid_ui(
 
 fn snap(p: Pos2, ppp: f32) -> Pos2 {
     pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp)
-}
-
-/// Scroll delta (points, positive = up / left) for this frame, smoothed by
-/// egui, sped up so that one mouse-wheel notch scrolls `notch_pt` points
-/// instead of egui's default. Touchpad scrolling gets the same speed-up.
-pub fn wheel_delta(ui: &Ui, notch_pt: f32) -> Vec2 {
-    let line = ui
-        .ctx()
-        .options(|o| o.input_options.line_scroll_speed)
-        .max(1.0);
-    ui.input(|i| i.smooth_scroll_delta) * notch_pt / line
 }

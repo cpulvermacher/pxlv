@@ -125,8 +125,6 @@ const GAP: f32 = 6.0;
 const COMPLETE_AFTER: f64 = 0.5;
 /// Zooming or resizing is over after this long (seconds) without a change.
 const STEADY_AFTER: f64 = 0.2;
-/// Stream: points scrolled per mouse-wheel notch (egui's default is 40).
-const STREAM_NOTCH: f32 = 120.0;
 /// Stream: the image at this fraction of the view height is the current one.
 const PROBE: f32 = 1.0 / 3.0;
 
@@ -744,7 +742,7 @@ impl ViewerState {
         let mut dy = self.pending_scroll;
         self.pending_scroll = 0.0;
         if hovered {
-            let wheel = crate::grid::wheel_delta(ui, STREAM_NOTCH);
+            let wheel = ui.input(|i| i.smooth_scroll_delta);
             dy -= wheel.y;
             self.pan.x += wheel.x;
         }

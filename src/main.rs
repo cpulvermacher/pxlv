@@ -11,6 +11,7 @@ mod natsort;
 mod openwith;
 mod pool;
 mod scan;
+mod scroll;
 mod sizes;
 mod store;
 mod thumbs;
