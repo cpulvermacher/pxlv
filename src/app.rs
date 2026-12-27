@@ -191,6 +191,8 @@ pub struct App {
     pinch: Option<std::sync::Arc<crate::gestures::Pinch>>,
     theme: ThemePreference,
     message: Option<Message>,
+    /// The window title as last set.
+    title: String,
     /// Cached date and size of the current image: (key, date text, size).
     date_cache: Option<(u64, String, Option<u64>)>,
     /// File sizes of the listing (status bar), once counted...
@@ -385,6 +387,7 @@ impl App {
             pinch: None,
             theme: settings.theme,
             message: None,
+            title: String::new(),
             date_cache: None,
             sizes: None,
             size_job: None,
@@ -2080,6 +2083,25 @@ impl App {
         self.viewer.on_external_select(self.selected);
     }
 
+    /// "file – folder – pxlv"; the folder is the one containing the file.
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let folder = |dir: &Path| match dir.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => dir.display().to_string(),
+        };
+        let title = if self.listing.is_empty() {
+            format!("{} – pxlv", folder(&self.dir))
+        } else {
+            let i = self.selected;
+            let dir = folder(self.listing.dir(i));
+            format!("{} – {dir} – pxlv", self.listing.name(i))
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         self.fullscreen = on;
         self.tree_focus = false;
@@ -2893,6 +2915,7 @@ impl App {
             );
         }
         self.dialogs(&ctx);
+        self.update_title(&ctx);
     }
 }
 
