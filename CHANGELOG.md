@@ -1,5 +1,9 @@
 # Change Log
 
+## [Unreleased]
+- Touchpad scrolling is faster and coasts after lifting the fingers (Wayland); the folder tree also scrolls faster with a mouse wheel
+- Scroll speed setting
+
 ## [0.19.2]
 - Menus also open with Alt + the underlined letter
 - Tab completion of folder names in the move and copy dialogs

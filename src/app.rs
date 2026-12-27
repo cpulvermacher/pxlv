@@ -13,6 +13,7 @@ use crate::help;
 use crate::marks::Marks;
 use crate::openwith::{self, Application, Opened, Stamps};
 use crate::scan::{Listing, ScanJob, Sort, SortKey};
+use crate::scroll::Scroll;
 use crate::store::{FullEntry, FullStore, ThumbStore, key_for, key_for_path};
 use crate::thumbs::{Flavor, ThumbCache};
 use crate::tree::DirTree;
@@ -153,6 +154,7 @@ pub struct App {
     full: FullStore,
     grid: GridState,
     viewer: ViewerState,
+    scroll: Scroll,
     fullscreen: bool,
     /// Show the info overlay on the image.
     info: bool,
@@ -209,6 +211,7 @@ struct Settings {
     info: bool,
     theme: ThemePreference,
     thumb_pt: f32,
+    scroll_speed: f32,
     recent_targets: Vec<PathBuf>,
     recent_dirs: Vec<PathBuf>,
 }
@@ -227,6 +230,7 @@ impl Default for Settings {
             info: false,
             theme: DEFAULT_THEME,
             thumb_pt: 128.0,
+            scroll_speed: 1.0,
             recent_targets: Vec::new(),
             recent_dirs: Vec::new(),
         }
@@ -264,6 +268,7 @@ impl App {
             info: self.info,
             theme: self.theme,
             thumb_pt: self.thumb_pt,
+            scroll_speed: self.scroll.speed,
             recent_targets: self.recent_targets.clone(),
             recent_dirs: self.recent_dirs.clone(),
         }
@@ -333,6 +338,7 @@ impl App {
             full: FullStore::new(&ctx, max_tex),
             grid: GridState::default(),
             viewer: ViewerState::default(),
+            scroll: Scroll::new(settings.scroll_speed.clamp(0.25, 4.0)),
             fullscreen: false,
             info: settings.info,
             thumb_pt: settings.thumb_pt.clamp(48.0, 384.0),
@@ -1340,6 +1346,19 @@ impl App {
                                     .step_by(8.0)
                                     .suffix(" pt"),
                             );
+                            ui.end_row();
+                            ui.label("Scroll speed");
+                            ui.add(
+                                egui::Slider::new(&mut self.scroll.speed, 0.25..=4.0)
+                                    .logarithmic(true)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                                    .custom_parser(|s| {
+                                        let s = s.trim().trim_end_matches('%').trim();
+                                        s.parse::<f64>().ok().map(|p| p / 100.0)
+                                    }),
+                            )
+                            .on_hover_text("Stream mode, thumbnails and folder tree");
                             ui.end_row();
                             ui.label("Preview");
                             ui.checkbox(
@@ -2620,6 +2639,8 @@ impl App {
         self.full.poll(&ctx);
         self.handle_keys(&ctx);
         self.viewer.ignore_clicks = Popup::is_any_open(&ctx);
+        self.scroll.update(&ctx);
+        self.grid.touchpad = self.scroll.touchpad;
         let ppp = ctx.pixels_per_point();
         self.thumbs
             .set_flavor(Flavor::for_pixels(self.thumb_pt * ppp));
