@@ -349,6 +349,8 @@ pub const SECTIONS: &[Section] = &[
         menu: None,
         commands: &[],
         extra: &[
+            ("Alt+Up / Alt+Down", "Previous / next folder"),
+            ("Alt+Left", "Up to parent folder"),
             ("Tab", "Switch between images and folder tree"),
             ("Up / Down, PgUp / PgDn, Home / End", "Move in the tree"),
             ("Right / Left", "Expand / collapse, or go to the parent"),
