@@ -995,6 +995,12 @@ impl App {
 
     fn trash_targets(&mut self) {
         let items = self.targets();
+        if self.target_marks() == 0
+            && let Some((_, path)) = items.first()
+            && !self.viewer.shows(key_for_path(path))
+        {
+            return; // still loading, the previous image may be on screen
+        }
         let id = self.listing.id;
         self.start_op(OpKind::Trash, items, id);
     }

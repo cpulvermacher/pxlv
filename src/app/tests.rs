@@ -417,6 +417,32 @@ fn delete_permanently_after_confirming() {
 }
 
 #[test]
+fn del_waits_for_the_image() {
+    let f = Fixture::new("del-loading");
+    std::fs::write(f.dir().join("c.jpg"), "broken").unwrap();
+    write_jpeg(&f.dir().join("e.jpg"), 4000, 3000);
+    let mut h = f.harness(f.dir(), Settings::default());
+    wait(&mut h, "first image", |a| loaded(a, "a.jpg").is_some());
+    h.step();
+    let shown = |a: &App| a.viewer.shows(key_for(&a.listing, a.selected));
+    assert!(shown(h.state()));
+
+    // Not preloaded and slow to decode.
+    press(&mut h, Key::End);
+    press(&mut h, Key::Delete);
+    assert_eq!(selected_name(h.state()), "e.jpg");
+    assert!(h.state().op.is_none());
+    wait(&mut h, "last image", shown);
+
+    // An image that can't be displayed counts as shown once the error is.
+    for _ in 0..2 {
+        press(&mut h, Key::ArrowLeft);
+    }
+    wait(&mut h, "error", shown);
+    assert!(loaded(h.state(), "c.jpg").is_none());
+}
+
+#[test]
 fn move_into_new_folder() {
     let f = Fixture::new("move");
     let mut h = f.harness(f.dir().join("a.jpg"), Settings::default());

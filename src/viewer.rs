@@ -31,6 +31,8 @@ pub struct ViewerState {
     /// Single mode: last fully decoded image shown (kept on screen while the
     /// next one decodes when `preview` is off).
     held: Option<u64>,
+    /// Single mode: image (key) on screen, also if it failed to load.
+    on_screen: Option<u64>,
     /// Stream: index of the current image, which the others are laid out
     /// around...
     pub anchor: usize,
@@ -138,6 +140,7 @@ impl Default for ViewerState {
             fit_upscale: false,
             preview: false,
             held: None,
+            on_screen: None,
             anchor: 0,
             offset: 0.0,
             ignore_clicks: false,
@@ -197,6 +200,12 @@ impl ViewerState {
         }
         self.pan = Vec2::ZERO;
         self.align = Some(Edge::Top);
+    }
+
+    /// Whether image `key` is what the user sees, not the previous one while it
+    /// loads (stream mode never shows another image in its place).
+    pub fn shows(&self, key: u64) -> bool {
+        self.mode == Mode::Stream || self.on_screen == Some(key)
     }
 
     pub fn fit_mode(&self) -> FitMode {
@@ -447,7 +456,9 @@ impl ViewerState {
             // neighbouring image.
             let steps = wheel_steps(&mut self.wheel_acc, wheel) + step;
             self.change_image(steps, sel, n, out);
+            self.on_screen = None;
             if let Some(FullEntry::Failed(e)) = full.peek(key) {
+                self.on_screen = Some(key);
                 painter_msg(
                     ui,
                     view,
@@ -537,6 +548,7 @@ impl ViewerState {
             size,
         );
         draw_item(ui, dest, listing, sel, full, thumbs, ppp, self.preview);
+        self.on_screen = Some(key);
         if let Some(FullEntry::Ready(_)) = full.peek(key) {
             self.held = Some(key);
         }
