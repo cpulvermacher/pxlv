@@ -1,5 +1,8 @@
 # Change Log
 
+## [0.19.5]
+- macOS: update bundled AVIF decoder (dav1d) to 1.6.0
+
 ## [0.19.4]
 - Folder tree by keyboard: Tab switches between images and tree
 - `Alt+Up` / `Alt+Down` open the previous / next folder in the tree; the parent folder is now `Alt+Left` (was `Alt+Up`)
