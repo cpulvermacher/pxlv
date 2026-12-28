@@ -1,5 +1,8 @@
 # Change Log
 
+## [0.19.5]
+- `Del` does nothing until the current image is on screen (it could trash an image not seen yet)
+
 ## [0.19.4]
 - Folder tree by keyboard: Tab switches between images and tree
 - `Alt+Up` / `Alt+Down` open the previous / next folder in the tree; the parent folder is now `Alt+Left` (was `Alt+Up`)
@@ -7,7 +10,6 @@
 - Show current file and folder in window title
 - Shorter shortcuts dialog: mostly lists keys that the menus don't show, now including the interface size (`Ctrl++`, `Ctrl+-`, `Ctrl+0`)
 - Hide mouse pointer in fullscreen after 1 s without movement
-- `Del` does nothing until the current image is on screen (it could trash an image not seen yet)
 - Fix a crash on broken GIFs with a width or height of 0
 
 ## [0.19.3]
