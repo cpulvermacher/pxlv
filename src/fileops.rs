@@ -648,13 +648,20 @@ fn copy_then_remove(src: &Path, dest: &Path) -> io::Result<()> {
 /// timestamps, fsynced, and checked to be complete.
 fn copy_to(src: &Path, dest: &Path) -> io::Result<()> {
     let meta = fs::metadata(src)?;
+    let mut input = fs::File::open(src)?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true) // never overwrite
+        .mode(meta.permissions().mode() & 0o7777)
+        .open(dest)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => {
+                io::Error::new(e.kind(), "already exists in destination")
+            }
+            _ => e,
+        })?;
+    // `dest` is ours from here on: remove it on errors.
     let res = (|| {
-        let mut input = fs::File::open(src)?;
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true) // never overwrite
-            .mode(meta.permissions().mode() & 0o7777)
-            .open(dest)?;
         io::copy(&mut input, &mut out)?;
         out.set_times(
             fs::FileTimes::new()
@@ -664,15 +671,8 @@ fn copy_to(src: &Path, dest: &Path) -> io::Result<()> {
         out.sync_all()
     })();
     if let Err(e) = res {
-        // Only remove what we created (create_new failed => not ours).
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            let _ = fs::remove_file(dest);
-            return Err(e);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "already exists in destination",
-        ));
+        let _ = fs::remove_file(dest);
+        return Err(e);
     }
     // Paranoia: make sure we copied everything (before a move deletes the
     // source).
@@ -730,6 +730,20 @@ mod tests {
 
         rename_dir(&d.join("a"), &d.join("b")).unwrap();
         assert!(d.join("b/x").is_dir() && !d.join("a").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn failed_copy_keeps_existing_file() {
+        let d = std::env::temp_dir().join(format!("pxlv-failcopy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::write(d.join("dst/a.jpg"), b"old").unwrap();
+        // Can be stat'ed but not opened, also by root.
+        let _socket = std::os::unix::net::UnixListener::bind(d.join("a.jpg")).unwrap();
+
+        assert!(copy_file(&d.join("a.jpg"), &d.join("dst")).is_err());
+        assert_eq!(fs::read(d.join("dst/a.jpg")).unwrap(), b"old");
         let _ = fs::remove_dir_all(&d);
     }
 
