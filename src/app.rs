@@ -188,7 +188,7 @@ pub struct App {
     /// Touchpad pinch gestures (X11 / Wayland), if available. On macOS
     /// winit reports them itself (egui's `zoom_delta`).
     #[cfg(target_os = "linux")]
-    pinch: Option<std::sync::Arc<crate::gestures::Pinch>>,
+    pinch: Option<crate::gestures::Listener>,
     theme: ThemePreference,
     message: Option<Message>,
     /// The window title as last set.
@@ -2735,6 +2735,11 @@ fn fmt_n(n: usize) -> String {
 }
 
 impl eframe::App for App {
+    #[cfg(target_os = "linux")]
+    fn on_exit(&mut self) {
+        self.pinch = None; // before winit closes the display
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings());
     }
@@ -2765,7 +2770,7 @@ impl App {
         let ppp = ctx.pixels_per_point();
         #[cfg(target_os = "linux")]
         if let Some(p) = &self.pinch {
-            self.viewer.pinch = p.take(ppp);
+            self.viewer.pinch = p.pinch.take(ppp);
         }
         self.scroll.update(&ctx, self.viewer.pinch.is_some());
         self.grid.touchpad = self.scroll.touchpad;

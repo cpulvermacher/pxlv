@@ -12,7 +12,9 @@
 //! takes them once per frame (`Pinch::take`). If the server lacks support
 //! (XInput < 2.4, no pointer-gestures global), nothing happens.
 
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -73,8 +75,25 @@ impl Pinch {
     }
 }
 
+/// Handle for the thread that listens for pinch gestures. Drop it before winit
+/// closes the Wayland connection, because the thread uses the same Wayland
+/// connection.
+pub struct Listener {
+    pub pinch: Arc<Pinch>,
+    wayland: Option<(UnixStream, JoinHandle<()>)>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.wayland.take() {
+            drop(stop);
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Start listening for pinch gestures on the app's window.
-pub fn start(cc: &eframe::CreationContext<'_>) -> Option<Arc<Pinch>> {
+pub fn start(cc: &eframe::CreationContext<'_>) -> Option<Listener> {
     let window = cc.window_handle().ok()?.as_raw();
     let display = cc.display_handle().ok()?.as_raw();
     let pinch = Arc::new(Pinch {
@@ -82,21 +101,29 @@ pub fn start(cc: &eframe::CreationContext<'_>) -> Option<Arc<Pinch>> {
         ctx: cc.egui_ctx.clone(),
     });
     let p = pinch.clone();
+    let mut wayland = None;
     match (window, display) {
-        (RawWindowHandle::Xlib(w), _) => spawn(move || x11::run(w.window as u32, &p)),
-        (RawWindowHandle::Xcb(w), _) => spawn(move || x11::run(w.window.get(), &p)),
+        (RawWindowHandle::Xlib(w), _) => {
+            spawn(move || x11::run(w.window as u32, &p))?;
+        }
+        (RawWindowHandle::Xcb(w), _) => {
+            spawn(move || x11::run(w.window.get(), &p))?;
+        }
         (_, RawDisplayHandle::Wayland(d)) => {
-            // The display outlives the app (it belongs to winit's event loop).
             let ptr = d.display.as_ptr() as usize;
-            spawn(move || wayland::run(ptr, p))
+            let (stop, stopped) = UnixStream::pair().ok()?;
+            let thread = spawn(move || wayland::run(ptr, p, &stopped))?;
+            wayland = Some((stop, thread));
         }
         _ => return None,
     }
-    Some(pinch)
+    Some(Listener { pinch, wayland })
 }
 
-fn spawn(f: impl FnOnce() -> Result<(), Box<dyn std::error::Error>> + Send + 'static) {
-    let _ = std::thread::Builder::new()
+fn spawn(
+    f: impl FnOnce() -> Result<(), Box<dyn std::error::Error>> + Send + 'static,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("gestures".into())
         .spawn(move || {
             if let Err(e) = f()
@@ -104,7 +131,8 @@ fn spawn(f: impl FnOnce() -> Result<(), Box<dyn std::error::Error>> + Send + 'st
             {
                 eprintln!("pinch gestures unavailable: {e}");
             }
-        });
+        })
+        .ok()
 }
 
 mod x11 {
@@ -161,7 +189,7 @@ mod x11 {
 
 mod wayland {
     use super::{Pinch, Pos};
-    use wayland_client::backend::Backend;
+    use wayland_client::backend::{Backend, WaylandError};
     use wayland_client::protocol::{wl_pointer, wl_registry, wl_seat};
     use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
     use wayland_protocols::wp::pointer_gestures::zv1::client::{
@@ -169,6 +197,9 @@ mod wayland {
         zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
     };
 
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
     use std::sync::Arc;
 
     struct S {
@@ -196,9 +227,13 @@ mod wayland {
         }
     }
 
-    pub fn run(display: usize, pinch: Arc<Pinch>) -> Result<(), Box<dyn std::error::Error>> {
-        // SAFETY: winit's wl_display stays alive until its event loop ends;
-        // after that we only leak (see below), never call into it.
+    /// Returns when the other end of `stopped` is closed.
+    pub fn run(
+        display: usize,
+        pinch: Arc<Pinch>,
+        stopped: &UnixStream,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // SAFETY: `Listener` ends this thread before winit closes the display.
         let backend = unsafe { Backend::from_foreign_display(display as *mut _) };
         let conn = Connection::from_backend(backend);
         let mut queue = conn.new_event_queue();
@@ -218,14 +253,37 @@ mod wayland {
             return Err("compositor lacks zwp_pointer_gestures_v1".into());
         }
         loop {
-            if let Err(e) = queue.blocking_dispatch(&mut s) {
-                // On exit winit disconnects the display (EBADF here).
-                // Destroying our proxies now would crash in libwayland
-                // (wl_proxy_destroy on freed state): leak them instead.
-                std::mem::forget(s);
-                std::mem::forget(queue);
-                std::mem::forget(conn);
+            queue.dispatch_pending(&mut s)?;
+            queue.flush()?;
+            let Some(guard) = queue.prepare_read() else {
+                continue;
+            };
+            let poll = |fd: i32| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut fds = [
+                poll(guard.connection_fd().as_raw_fd()),
+                poll(stopped.as_raw_fd()),
+            ];
+            // SAFETY: `fds` has two entries.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 return Err(e.into());
+            }
+            if fds[1].revents != 0 {
+                return Ok(());
+            }
+            match guard.read() {
+                // Another thread read the events.
+                Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                r => {
+                    r?;
+                }
             }
         }
     }

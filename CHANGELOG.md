@@ -3,6 +3,7 @@
 ## [0.19.5]
 - Fix a failed copy or move deleting a file of the same name in the destination
 - macOS: update bundled AVIF decoder (dav1d) to 1.6.0
+- Wayland: fix occasional "Io error" messages on exit
 
 ## [0.19.4]
 - Folder tree by keyboard: Tab switches between images and tree
