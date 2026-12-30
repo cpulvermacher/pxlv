@@ -126,7 +126,7 @@ impl ThumbStore {
             }
             match img {
                 Some(img) => {
-                    let size = img.size;
+                    let size = img.resolution();
                     let tex = ctx.load_texture("thumb", img, TextureOptions::LINEAR);
                     self.tex.put(key, Thumb { tex, size });
                 }
@@ -408,7 +408,7 @@ impl FullStore {
                     .levels
                     .into_iter()
                     .map(|img| {
-                        let size = img.size;
+                        let size = img.resolution();
                         (ctx.load_texture("image", img, TextureOptions::LINEAR), size)
                     })
                     .collect();
@@ -429,7 +429,7 @@ impl FullStore {
                     .frames
                     .into_iter()
                     .map(|(img, d)| {
-                        bytes += img.size[0] * img.size[1] * 4;
+                        bytes += img.resolution()[0] * img.resolution()[1] * 4;
                         (ctx.load_texture("frame", img, TextureOptions::LINEAR), d)
                     })
                     .collect();
