@@ -573,7 +573,7 @@ impl DirTree {
                 let slot_w = (1.5 * thumb_h).round();
                 let key = path_key(&n.path);
                 if let Some(tex) = self.thumbs.get(key) {
-                    let s = tex.size_vec2();
+                    let s = tex.resolution_vec2();
                     let size = s * (thumb_h / s.y).min(slot_w / s.x);
                     let slot = egui::Rect::from_min_size(
                         egui::pos2(x0 + 16.0, rect.top()),

@@ -29,8 +29,8 @@ assets = [
 [dependencies]
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "wgpu", "default_fonts", "persistence", "system_fonts"] }
-egui = { version = "0.37.0", default-features = false }
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "wgpu", "default_fonts", "persistence", "system_fonts"] }
+egui = { version = "0.38.1", default-features = false }
 fast_image_resize = "6.2.0"
 image = { version = "0.25.10", default-features = false, features = ["avif-native", "bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 libc = "0.2.191"
@@ -46,7 +46,7 @@ zune-core = "0.5.6"
 zune-jpeg = { version = "0.5.19", features = ["arith"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
@@ -71,7 +71,7 @@ opt-level = 3
 debug = false
 
 [dev-dependencies]
-egui_kittest = "0.37"
+egui_kittest = "0.38"
 
 # An example so it can use the dependencies; run by util/screenshot.sh.
 [[example]]
