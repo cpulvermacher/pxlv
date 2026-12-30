@@ -75,8 +75,8 @@ impl Pinch {
     }
 }
 
-/// The listening thread. On Wayland, dropping this ends it, which has to happen
-/// before winit disconnects the display it shares.
+/// Listens for pinch gestures until dropped. Drop it before winit closes the
+/// Wayland connection, which the listening thread also uses.
 pub struct Listener {
     pub pinch: Arc<Pinch>,
     wayland: Option<(UnixStream, JoinHandle<()>)>,
@@ -85,7 +85,7 @@ pub struct Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         if let Some((stop, thread)) = self.wayland.take() {
-            drop(stop); // the thread sees the closed socket
+            drop(stop);
             let _ = thread.join();
         }
     }
@@ -226,14 +226,13 @@ mod wayland {
         }
     }
 
-    /// Runs until the other end of `stopped` is closed.
+    /// Returns when the other end of `stopped` is closed.
     pub fn run(
         display: usize,
         pinch: Arc<Pinch>,
         stopped: &UnixStream,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // SAFETY: winit's wl_display lives until its event loop ends, which is
-        // after `Listener` joined this thread.
+        // SAFETY: `Listener` ends this thread before winit closes the display.
         let backend = unsafe { Backend::from_foreign_display(display as *mut _) };
         let conn = Connection::from_backend(backend);
         let mut queue = conn.new_event_queue();
@@ -256,7 +255,7 @@ mod wayland {
             queue.dispatch_pending(&mut s)?;
             queue.flush()?;
             let Some(guard) = queue.prepare_read() else {
-                continue; // more events are pending
+                continue;
             };
             let poll = |fd: i32| libc::pollfd {
                 fd,
@@ -267,7 +266,7 @@ mod wayland {
                 poll(guard.connection_fd().as_raw_fd()),
                 poll(stopped.as_raw_fd()),
             ];
-            // SAFETY: two valid pollfds with open fds.
+            // SAFETY: `fds` has two entries.
             if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {

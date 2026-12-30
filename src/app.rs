@@ -2737,7 +2737,7 @@ fn fmt_n(n: usize) -> String {
 impl eframe::App for App {
     #[cfg(target_os = "linux")]
     fn on_exit(&mut self) {
-        self.pinch = None; // while the display is still connected
+        self.pinch = None; // before winit closes the display
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
