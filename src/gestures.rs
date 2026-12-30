@@ -75,8 +75,8 @@ impl Pinch {
     }
 }
 
-/// Listens for pinch gestures until dropped. Drop it before winit closes the
-/// Wayland connection, which the listening thread also uses.
+/// Handle for the thread that listens for pinch gestures. Drop it before winit
+/// closes the Wayland connection, because the thread uses the same one.
 pub struct Listener {
     pub pinch: Arc<Pinch>,
     wayland: Option<(UnixStream, JoinHandle<()>)>,
