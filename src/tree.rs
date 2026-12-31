@@ -52,7 +52,7 @@ impl DirThumbs {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok((key, img)) = self.pool.rx.try_recv() {
+        while let Some((key, img)) = self.pool.try_recv() {
             let tex = img.map(|img| ctx.load_texture("dirthumb", img, TextureOptions::LINEAR));
             self.done.insert(key, tex);
         }

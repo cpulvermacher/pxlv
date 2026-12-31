@@ -191,6 +191,38 @@ fn neighbours_are_preloaded() {
     });
 }
 
+/// Images decode faster than one is uploaded per frame.
+#[test]
+fn decoded_images_do_not_pile_up() {
+    let f = Fixture::new("pileup");
+    for i in 0..40 {
+        write_jpeg(&f.dir().join(format!("g{i:02}.jpg")), 60, 40);
+    }
+    let mut h = f.harness(f.dir(), Settings::default());
+    wait(&mut h, "neighbours", |a| loaded(a, "c.jpg").is_some());
+    let decoded = |h: &Harness<'_, App>| {
+        let t = Instant::now();
+        while h.state().full.pending() > 0 && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for _ in 0..30 {
+        for _ in 0..3 {
+            h.key_press(Key::ArrowRight);
+        }
+        h.step();
+        decoded(&h);
+        let waiting = h.state().full.waiting();
+        assert!(waiting <= 8, "{waiting} images waiting");
+    }
+    for _ in 0..4 {
+        h.step();
+        decoded(&h);
+    }
+    let name = selected_name(h.state());
+    assert!(loaded(h.state(), &name).is_some(), "{name} is not shown");
+}
+
 /// The decoded image `name`, if it is loaded.
 fn loaded<'a>(a: &'a App, name: &str) -> Option<&'a crate::store::Full> {
     let i = (0..a.listing.len()).find(|&i| a.listing.name(i) == name)?;
