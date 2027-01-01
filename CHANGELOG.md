@@ -1,12 +1,13 @@
 # Change Log
 
 ## [0.19.6]
-- Fix the image no longer updating while memory use keeps growing
-- Fix outdated images and thumbnails after renaming files to names used before
-- F5 also reloads images and thumbnails that changed, and files that were incomplete
-- Faster jumps between large images (PNG, GIF, ...): loading of images no longer needed is stopped
-- A crash in an image decoder no longer stops the loading of other images
-- Limit memory for thumbnails; the largest thumbnail size is now 256 (was 384)
+- Fix a bug where the image stopped changing and pxlv used more and more memory
+- Fix the wrong picture being shown for a file after renaming
+- `F5` now also reloads images that have changed
+- Jumping between large images is faster
+- A broken image can no longer stop other images from loading
+- Thumbnails use less memory; their maximum size is now 256 (was 384)
+- In fullscreen, the mouse pointer stays hidden until you move it
 
 ## [0.19.5]
 - Fix a failed copy or move deleting a file of the same name in the destination

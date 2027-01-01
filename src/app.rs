@@ -182,6 +182,9 @@ pub struct App {
     opened: Stamps,
     changed: Option<Receiver<Stamps>>,
     had_focus: bool,
+    /// Mouse pointer (`None` outside the window), and when it last moved.
+    pointer_pos: Option<egui::Pos2>,
+    pointer_moved: f64,
     recent_targets: Vec<PathBuf>,
     /// Recently opened directories, most recent first (path bar dropdown).
     recent_dirs: Vec<PathBuf>,
@@ -377,6 +380,8 @@ impl App {
             opened: Stamps::new(),
             changed: None,
             had_focus: true,
+            pointer_pos: None,
+            pointer_moved: 0.0,
             // Drop move targets that no longer exist (a few stats, once).
             recent_targets: settings
                 .recent_targets
@@ -2120,16 +2125,22 @@ impl App {
     }
 
     /// In fullscreen, hide the mouse pointer once it has been still.
-    fn hide_pointer(&self, ctx: &egui::Context) {
-        const AFTER: f32 = 1.0;
+    fn hide_pointer(&mut self, ctx: &egui::Context) {
+        const AFTER: f64 = 1.0;
+        // egui's own time also counts events without a change of position.
+        let (time, pos) = ctx.input(|i| (i.time, i.pointer.latest_pos()));
+        if pos != self.pointer_pos {
+            self.pointer_pos = pos;
+            self.pointer_moved = time;
+        }
         if !self.fullscreen || !matches!(self.dialog, Dialog::None) || Popup::is_any_open(ctx) {
             return;
         }
-        let still = ctx.input(|i| i.pointer.time_since_last_movement());
+        let still = time - self.pointer_moved;
         if still >= AFTER {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         } else {
-            ctx.request_repaint_after(Duration::from_secs_f32(AFTER - still));
+            ctx.request_repaint_after(Duration::from_secs_f64(AFTER - still));
         }
     }
 
