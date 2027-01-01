@@ -297,6 +297,41 @@ fn jumping_cancels_images_no_longer_needed() {
     wait(&mut h, "first image", |a| loaded(a, "a.jpg").is_some());
 }
 
+#[test]
+fn thumbnail_memory_is_limited() {
+    let f = Fixture::new("thumb-memory");
+    for i in 0..200 {
+        write_jpeg(&f.dir().join(format!("g{i:03}.jpg")), 40, 30);
+    }
+    let mut h = f.harness(f.dir(), Settings::default());
+    h.state_mut().thumbs.budget = 30 * 40 * 30 * 4;
+    let near = |a: &App, i: usize| {
+        let mut keys = (i.saturating_sub(2)..(i + 3).min(a.listing.len()))
+            .map(|i| a.thumbs.peek(key_for(&a.listing, i)));
+        keys.all(|t| t.is_some())
+    };
+    let mut most = 0;
+    for i in [0, 50, 100, 150, 204, 0] {
+        h.state_mut().select(i);
+        wait(&mut h, "thumbnails", |a| {
+            a.thumbs.pending() == 0 && near(a, i)
+        });
+        most = most.max(h.state().thumbs.loaded());
+    }
+    assert!(most < 100, "{most} thumbnails loaded");
+}
+
+#[test]
+fn saved_thumbnail_size_is_limited() {
+    let f = Fixture::new("thumb-size");
+    let settings = Settings {
+        thumb_pt: 384.0,
+        ..Settings::default()
+    };
+    let h = f.harness(f.dir(), settings);
+    assert_eq!(h.state().thumb_pt, 256.0);
+}
+
 /// The decoded image `name`, if it is loaded.
 fn loaded<'a>(a: &'a App, name: &str) -> Option<&'a crate::store::Full> {
     let i = (0..a.listing.len()).find(|&i| a.listing.name(i) == name)?;

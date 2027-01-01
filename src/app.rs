@@ -256,6 +256,9 @@ const DEFAULT_THEME: ThemePreference = if cfg!(target_os = "linux") {
     ThemePreference::System
 };
 
+/// Largest thumbnail size that can be set (points).
+const MAX_THUMB_PT: f32 = 256.0;
+
 const SETTINGS_KEY: &str = "settings";
 /// How many recent directories the path bar dropdown remembers.
 const RECENT_DIRS: usize = 15;
@@ -351,7 +354,7 @@ impl App {
             scroll: Scroll::new(settings.scroll_speed.clamp(0.25, 4.0)),
             fullscreen: false,
             info: settings.info,
-            thumb_pt: settings.thumb_pt.clamp(48.0, 384.0),
+            thumb_pt: settings.thumb_pt.clamp(48.0, MAX_THUMB_PT),
             last_scan: None,
             ctx: ctx.clone(),
             debug: std::env::var_os("PXLV_DEBUG").is_some(),
@@ -1363,7 +1366,7 @@ impl App {
                             ui.end_row();
                             ui.label("Thumbnail size");
                             ui.add(
-                                egui::Slider::new(&mut self.thumb_pt, 48.0..=384.0)
+                                egui::Slider::new(&mut self.thumb_pt, 48.0..=MAX_THUMB_PT)
                                     .step_by(8.0)
                                     .suffix(" pt"),
                             );

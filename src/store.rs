@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -82,10 +81,19 @@ impl Generations {
     }
 }
 
+/// Loaded thumbnails to keep at most, unless more are needed at once.
+const MAX_THUMBS: usize = 3000;
+const MAX_THUMB_BYTES: usize = 256 << 20;
+
 pub struct ThumbStore {
     pool: Pool<ThumbMsg>,
     cache: Arc<ThumbCache>,
     tex: LruCache<u64, Thumb>,
+    /// Size of all textures in `tex`.
+    bytes: usize,
+    pub budget: usize,
+    /// Keys of the last request; never evicted.
+    wanted: HashSet<u64>,
     failed: HashSet<u64>,
     /// Shown until they are loaded again.
     outdated: HashSet<u64>,
@@ -106,7 +114,10 @@ impl ThumbStore {
         ThumbStore {
             pool: Pool::new("thumb", threads, 10, move || c.request_repaint()),
             cache: Arc::new(cache),
-            tex: LruCache::new(NonZeroUsize::new(3000).unwrap()),
+            tex: LruCache::unbounded(),
+            bytes: 0,
+            budget: MAX_THUMB_BYTES,
+            wanted: HashSet::new(),
             failed: HashSet::new(),
             outdated: HashSet::new(),
             check: false,
@@ -123,10 +134,7 @@ impl ThumbStore {
     pub fn set_flavor(&mut self, f: Flavor) {
         if f != self.flavor {
             self.flavor = f;
-            self.tex.clear();
-            self.failed.clear();
-            self.outdated.clear();
-            self.sig = None;
+            self.forget_all();
         }
     }
 
@@ -148,10 +156,13 @@ impl ThumbStore {
                 Some(img) => {
                     let size = img.resolution();
                     let tex = ctx.load_texture("thumb", img, TextureOptions::LINEAR);
+                    self.remove(key);
                     self.tex.put(key, Thumb { tex, size });
+                    self.bytes += size[0] * size[1] * 4;
+                    self.evict();
                 }
                 None => {
-                    self.tex.pop(&key);
+                    self.remove(key);
                     self.failed.insert(key);
                 }
             }
@@ -168,9 +179,27 @@ impl ThumbStore {
     pub fn peek(&self, key: u64) -> Option<&Thumb> {
         self.tex.peek(&key)
     }
+    fn remove(&mut self, key: u64) {
+        if let Some(t) = self.tex.pop(&key) {
+            self.bytes -= t.size[0] * t.size[1] * 4;
+        }
+    }
+    fn evict(&mut self) {
+        while self.bytes > self.budget || self.tex.len() > MAX_THUMBS {
+            let mut oldest = self.tex.iter().rev().map(|(&k, _)| k);
+            let Some(key) = oldest.find(|k| !self.wanted.contains(k)) else {
+                break;
+            };
+            self.remove(key);
+        }
+    }
+    #[cfg(test)]
+    pub fn loaded(&self) -> usize {
+        self.tex.len()
+    }
     /// Load it again when it is next needed (the file changed).
     pub fn forget(&mut self, key: u64) {
-        self.tex.pop(&key);
+        self.remove(key);
         self.failed.remove(&key);
         self.outdated.remove(&key);
         self.generations.next(key);
@@ -187,6 +216,7 @@ impl ThumbStore {
     /// Like `forget`, for all images.
     pub fn forget_all(&mut self) {
         self.tex.clear();
+        self.bytes = 0;
         self.failed.clear();
         self.outdated.clear();
         self.generations.next_all();
@@ -211,10 +241,7 @@ impl ThumbStore {
             return;
         }
         self.sig = Some(sig);
-        // Make sure the cache can hold everything we ask for.
-        if order.len() * 2 > self.tex.cap().get() {
-            self.tex.resize(NonZeroUsize::new(order.len() * 2).unwrap());
-        }
+        self.wanted = order.iter().map(|&i| key_for(listing, i)).collect();
         let flavor = self.flavor;
         let mut jobs: Vec<(u64, Job<ThumbMsg>)> = Vec::with_capacity(order.len());
         for &i in order {
