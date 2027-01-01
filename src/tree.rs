@@ -27,6 +27,8 @@ struct DirThumbs {
     done: HashMap<u64, Option<TextureHandle>>,
     /// Folders requested last frame (skip re-queuing when unchanged).
     sig: Vec<u64>,
+    /// Reloaded: cached thumbnails may be outdated.
+    check: bool,
 }
 
 /// Pixel size the folder thumbnails are scaled to (fits a tree row).
@@ -48,6 +50,7 @@ impl DirThumbs {
             cache,
             done: HashMap::new(),
             sig: vec![],
+            check: false,
         }
     }
 
@@ -74,6 +77,7 @@ impl DirThumbs {
             return;
         }
         self.sig = keys;
+        let check = self.check;
         let jobs: Vec<(u64, Job<Option<ColorImage>>)> = dirs
             .into_iter()
             .filter(|(k, _)| !self.done.contains_key(k))
@@ -81,7 +85,7 @@ impl DirThumbs {
                 let cache = self.cache.clone();
                 let job: Job<Option<ColorImage>> = Box::new(move || {
                     let img = scan::first_image(&dir, DIR_THUMB_SCAN_LIMIT)?;
-                    let ThumbOutcome::Ok(t) = cache.get(&img, Flavor::Normal) else {
+                    let ThumbOutcome::Ok(t) = cache.get(&img, Flavor::Normal, check) else {
                         return None;
                     };
                     let t = image::RgbaImage::from_raw(t.width, t.height, t.pixels)?;
@@ -387,6 +391,11 @@ impl DirTree {
         self.thumbs.sig.clear();
     }
 
+    /// Load all folder thumbnails again (folders have new names).
+    pub fn forget_thumbs(&mut self) {
+        self.thumbs.clear();
+    }
+
     pub fn reload(&mut self) {
         let root = Node {
             name: "/".into(),
@@ -397,6 +406,7 @@ impl DirTree {
         };
         self.nodes = vec![root];
         self.thumbs.clear();
+        self.thumbs.check = true;
         // Results from old requests would refer to stale ids; swap channel.
         let (tx, rx) = crossbeam_channel::unbounded();
         self.tx = tx;

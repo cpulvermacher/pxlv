@@ -2,6 +2,10 @@
 
 ## [0.19.6]
 - Fix the image no longer updating while memory use keeps growing
+- Fix outdated images and thumbnails after renaming files to names used before
+- F5 also reloads images and thumbnails that changed, and files that were incomplete
+- Faster jumps between large images (PNG, GIF, ...): loading of images no longer needed is stopped
+- A crash in an image decoder no longer stops the loading of other images
 
 ## [0.19.5]
 - Fix a failed copy or move deleting a file of the same name in the destination

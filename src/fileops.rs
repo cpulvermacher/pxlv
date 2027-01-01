@@ -187,7 +187,10 @@ fn run(
             }),
             OpKind::Copy(dir) => copy_file(&path, dir)
                 .map_err(|e| e.to_string())
-                .map(|dest| res.undo.push((path.clone(), dest))),
+                .map(|dest| {
+                    thumbs.remove(&dest); // left over from an earlier file
+                    res.undo.push((path.clone(), dest));
+                }),
             OpKind::Delete => fs::remove_file(&path)
                 .map_err(|e| e.to_string())
                 .map(|()| thumbs.remove(&path)),
@@ -366,7 +369,10 @@ fn rename_all(
         if dst != src && sources.contains(dst.as_path()) {
             let tmp = src.with_file_name(format!(".pxlv-rename-{}-{k}.tmp", std::process::id()));
             match rename_noreplace(src, &tmp) {
-                Ok(()) => from.push(Some(tmp)),
+                Ok(()) => {
+                    thumbs.relocate(src, &tmp);
+                    from.push(Some(tmp));
+                }
                 Err(e) => {
                     res.errors.push(format!("{}: {e}", file_name(src)));
                     from.push(None);
@@ -398,7 +404,7 @@ fn rename_all(
         match r {
             Ok(()) => {
                 if src != dst {
-                    thumbs.relocate(src, dst);
+                    thumbs.relocate(&from, dst);
                     res.undo.push((src.clone(), dst.clone()));
                 }
                 res.done.push(*i);
@@ -406,13 +412,19 @@ fn rename_all(
             }
             Err(e) => {
                 // Put a temporarily renamed file back.
-                if from != *src && rename_noreplace(&from, src).is_err() {
-                    res.errors.push(format!(
-                        "{}: {e}; left as {}",
-                        file_name(src),
-                        file_name(&from)
-                    ));
-                } else if !cancelled {
+                if from != *src {
+                    if rename_noreplace(&from, src).is_err() {
+                        res.errors.push(format!(
+                            "{}: {e}; left as {}",
+                            file_name(src),
+                            file_name(&from)
+                        ));
+                        progress.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    thumbs.relocate(&from, src);
+                }
+                if !cancelled {
                     res.errors.push(format!("{}: {e}", file_name(src)));
                 }
             }

@@ -223,6 +223,80 @@ fn decoded_images_do_not_pile_up() {
     assert!(loaded(h.state(), &name).is_some(), "{name} is not shown");
 }
 
+/// Sizes of the loaded image and thumbnail of `name`.
+fn shown_sizes(a: &App, name: &str) -> Option<([u32; 2], [usize; 2])> {
+    let full = loaded(a, name)?.orig;
+    let i = (0..a.listing.len()).find(|&i| a.listing.name(i) == name)?;
+    Some((full, a.thumbs.peek(key_for(&a.listing, i))?.size))
+}
+
+#[test]
+fn swapped_names_show_the_right_images() {
+    let f = Fixture::new("swapped");
+    let d = f.dir();
+    let mut h = f.harness(d.clone(), Settings::default());
+    let (a, b) = (([40, 30], [40, 30]), ([50, 30], [50, 30]));
+    let show = |h: &mut Harness<'_, App>, what: &str, first, second| {
+        wait(h, what, |s| {
+            s.op.is_none()
+                && s.scan.is_none()
+                && shown_sizes(s, "a.jpg") == Some(first)
+                && shown_sizes(s, "b.jpg") == Some(second)
+        });
+    };
+    show(&mut h, "images", a, b);
+    let id = h.state().listing.id;
+    let items = vec![(0, d.join("a.jpg")), (1, d.join("b.jpg"))];
+    let targets = Arc::new(vec![d.join("b.jpg"), d.join("a.jpg")]);
+    h.state_mut().start_op(OpKind::Rename(targets), items, id);
+    show(&mut h, "swapped images", b, a);
+    press_mod(&mut h, Modifiers::COMMAND, Key::Z);
+    show(&mut h, "images after undo", a, b);
+}
+
+#[test]
+fn rescan_loads_changed_and_completed_files() {
+    let f = Fixture::new("changed-f5");
+    let d = f.dir();
+    let complete = std::fs::read(d.join("b.jpg")).unwrap();
+    std::fs::write(d.join("b.jpg"), &complete[..100]).unwrap();
+    let mut h = f.harness(d.clone(), Settings::default());
+    wait(&mut h, "images", |a| {
+        let b = key_for(&a.listing, 1);
+        shown_sizes(a, "a.jpg") == Some(([40, 30], [40, 30]))
+            && matches!(a.full.peek(b), Some(FullEntry::Failed(_)))
+            && a.thumbs.is_failed(b)
+    });
+    write_jpeg(&d.join("a.jpg"), 77, 33);
+    std::fs::write(d.join("b.jpg"), &complete).unwrap();
+    press(&mut h, Key::F5);
+    // No "Loading…" in between.
+    assert!(loaded(h.state(), "a.jpg").is_some());
+    wait(&mut h, "new images", |a| {
+        shown_sizes(a, "a.jpg") == Some(([77, 33], [77, 33]))
+            && shown_sizes(a, "b.jpg") == Some(([50, 30], [50, 30]))
+    });
+}
+
+#[test]
+fn jumping_cancels_images_no_longer_needed() {
+    let f = Fixture::new("cancel");
+    for i in 0..10 {
+        write_jpeg(&f.dir().join(format!("g{i}.jpg")), 60, 40);
+    }
+    let mut h = f.harness(f.dir(), Settings::default());
+    wait(&mut h, "neighbours", |a| loaded(a, "c.jpg").is_some());
+    let flag = |a: &App, i| a.full.cancel_flag(key_for(&a.listing, i));
+    let first = flag(h.state(), 0).unwrap();
+    h.state_mut().select(10);
+    h.step();
+    assert!(first.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(flag(h.state(), 0).is_none());
+    // Needed again.
+    h.state_mut().select(0);
+    wait(&mut h, "first image", |a| loaded(a, "a.jpg").is_some());
+}
+
 /// The decoded image `name`, if it is loaded.
 fn loaded<'a>(a: &'a App, name: &str) -> Option<&'a crate::store::Full> {
     let i = (0..a.listing.len()).find(|&i| a.listing.name(i) == name)?;
