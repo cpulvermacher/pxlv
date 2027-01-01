@@ -996,33 +996,22 @@ fn fullscreen_hides_still_pointer() {
     press(&mut h, Key::F11);
     still(&mut h);
     assert!(hidden(&h));
-    h.hover_at(egui::pos2(810.0, 400.0));
+    // Scrolling, with an event for the same position.
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    h.hover_at(egui::pos2(800.0, 400.0));
+    h.step();
+    assert!(hidden(&h));
+    h.hover_at(egui::pos2(801.0, 400.0));
     h.step();
     assert!(!hidden(&h));
     still(&mut h);
     assert!(hidden(&h));
-
-    // Nudges, also larger ones while scrolling, are not movement.
-    h.hover_at(egui::pos2(811.0, 400.0));
-    h.step();
-    assert!(hidden(&h));
-    for x in [815.0, 820.0, 825.0] {
-        h.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: egui::vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Unknown,
-            modifiers: Modifiers::NONE,
-        });
-        h.hover_at(egui::pos2(x, 400.0));
-        h.step();
-        assert!(hidden(&h));
-    }
-    still(&mut h);
-    h.hover_at(egui::pos2(835.0, 400.0));
-    h.step();
-    assert!(!hidden(&h));
-    still(&mut h);
 
     // Visible while there is something to click.
     press(&mut h, Key::E);

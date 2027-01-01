@@ -182,7 +182,8 @@ pub struct App {
     opened: Stamps,
     changed: Option<Receiver<Stamps>>,
     had_focus: bool,
-    pointer: PointerRest,
+    /// When the mouse pointer last moved.
+    pointer_moved: f64,
     recent_targets: Vec<PathBuf>,
     /// Recently opened directories, most recent first (path bar dropdown).
     recent_dirs: Vec<PathBuf>,
@@ -256,36 +257,6 @@ const DEFAULT_THEME: ThemePreference = if cfg!(target_os = "linux") {
 } else {
     ThemePreference::System
 };
-
-/// When the mouse pointer was last moved on purpose. egui also counts nudges
-/// while turning the wheel, and events without a change of position.
-#[derive(Default)]
-struct PointerRest {
-    pos: egui::Pos2,
-    moved: f64,
-    scrolled: f64,
-}
-
-impl PointerRest {
-    /// Seconds since then; call this every frame.
-    fn still_for(&mut self, i: &egui::InputState) -> f64 {
-        const NUDGE: f32 = 4.0;
-        const SCROLLING: f64 = 0.3;
-        let wheel = |e: &egui::Event| matches!(e, egui::Event::MouseWheel { .. });
-        if i.events.iter().any(wheel) {
-            self.scrolled = i.time;
-        }
-        if let Some(pos) = i.pointer.latest_pos() {
-            if i.time - self.scrolled < SCROLLING {
-                self.pos = pos;
-            } else if pos.distance(self.pos) > NUDGE {
-                self.pos = pos;
-                self.moved = i.time;
-            }
-        }
-        i.time - self.moved
-    }
-}
 
 /// Largest thumbnail size that can be set (points).
 const MAX_THUMB_PT: f32 = 256.0;
@@ -408,7 +379,7 @@ impl App {
             opened: Stamps::new(),
             changed: None,
             had_focus: true,
-            pointer: PointerRest::default(),
+            pointer_moved: 0.0,
             // Drop move targets that no longer exist (a few stats, once).
             recent_targets: settings
                 .recent_targets
@@ -2154,10 +2125,15 @@ impl App {
     /// In fullscreen, hide the mouse pointer once it has been still.
     fn hide_pointer(&mut self, ctx: &egui::Context) {
         const AFTER: f64 = 1.0;
-        let still = ctx.input(|i| self.pointer.still_for(i));
+        // egui's own time also counts events without a change of position.
+        let (time, delta) = ctx.input(|i| (i.time, i.pointer.delta()));
+        if delta != egui::Vec2::ZERO {
+            self.pointer_moved = time;
+        }
         if !self.fullscreen || !matches!(self.dialog, Dialog::None) || Popup::is_any_open(ctx) {
             return;
         }
+        let still = time - self.pointer_moved;
         if still >= AFTER {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         } else {
