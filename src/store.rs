@@ -114,7 +114,7 @@ impl ThumbStore {
     /// Upload finished thumbnails, within a small per-frame time budget.
     pub fn poll(&mut self, ctx: &egui::Context) {
         let t0 = Instant::now();
-        while let Ok((_, msg)) = self.pool.rx.try_recv() {
+        while let Some((_, msg)) = self.pool.try_recv() {
             let ThumbMsg {
                 key,
                 generation,
@@ -185,8 +185,10 @@ impl ThumbStore {
             let path: PathBuf = listing.path(i);
             let cache = self.cache.clone();
             let generation = self.generations.get(key);
-            // Another job than one still running for the old file.
-            let id = key.wrapping_add(generation);
+            // Another job than one still running for the old file or size.
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (key, generation, flavor).hash(&mut h);
+            let id = h.finish();
             jobs.push((
                 id,
                 Box::new(move || ThumbMsg {
@@ -309,7 +311,8 @@ pub struct FullStore {
     max_tex: u32,
     /// Last request, to skip unchanged ones; `None` after an image arrived.
     last: Option<(u64, FullRequest)>,
-    wanted: usize,
+    /// Keys of the last request.
+    wanted: Vec<u64>,
 }
 
 /// Long side of the smallest pyramid level.
@@ -376,21 +379,23 @@ impl FullStore {
             budget: 1024 << 20,
             max_tex,
             last: None,
-            wanted: 0,
+            wanted: vec![],
         }
     }
 
-    /// Upload at most one decoded image per frame (they can be large).
+    /// Upload at most one decoded image per frame (they can be large). Images
+    /// that are no longer wanted are dropped, so that they don't delay others.
     pub fn poll(&mut self, ctx: &egui::Context) {
-        if let Ok((_, msg)) = self.pool.rx.try_recv() {
+        while let Some((_, msg)) = self.pool.try_recv() {
             self.last = None;
-            if msg.generation == self.generations.get(msg.key) {
+            if msg.generation == self.generations.get(msg.key) && self.wanted.contains(&msg.key) {
                 self.insert(ctx, msg.key, msg.result);
                 self.evict();
+                break;
             }
-            if !self.pool.rx.is_empty() {
-                ctx.request_repaint();
-            }
+        }
+        if self.pool.ready() > 0 {
+            ctx.request_repaint();
         }
     }
 
@@ -453,7 +458,7 @@ impl FullStore {
 
     fn evict(&mut self) {
         // Never evict the most recently wanted images.
-        while self.bytes > self.budget && self.entries.len() > self.wanted.max(1) {
+        while self.bytes > self.budget && self.entries.len() > self.wanted.len().max(1) {
             match self.entries.pop_lru() {
                 Some((_, FullEntry::Ready(f))) => self.bytes -= f.bytes,
                 Some(_) => {}
@@ -480,12 +485,18 @@ impl FullStore {
 
     #[cfg(test)]
     pub fn wanted(&self) -> usize {
-        self.wanted
+        self.wanted.len()
     }
 
     #[cfg(test)]
     pub fn pending(&self) -> usize {
         self.pool.pending()
+    }
+
+    /// Decoded images that were not uploaded yet.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.pool.ready()
     }
 
     /// Load the requested images at the size they are shown at. The current
@@ -525,7 +536,7 @@ impl FullStore {
         }
         // After the neighbours, which may be needed any moment.
         jobs.extend(complete_later);
-        self.wanted = keys.len();
+        self.wanted = keys;
         self.last = Some((listing.id, req));
         self.pool.set_jobs(jobs);
     }
@@ -534,7 +545,7 @@ impl FullStore {
     pub fn cancel(&mut self) {
         self.pool.set_jobs([]);
         self.last = None;
-        self.wanted = 0;
+        self.wanted.clear();
     }
 
     /// Pool jobs are keyed by image and target: an image can be needed at

@@ -1,5 +1,8 @@
 # Change Log
 
+## [0.19.6]
+- Fix the image no longer updating while memory use keeps growing
+
 ## [0.19.5]
 - Fix a failed copy or move deleting a file of the same name in the destination
 - macOS: update bundled AVIF decoder (dav1d) to 1.6.0

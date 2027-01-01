@@ -3,8 +3,8 @@
 //! The UI calls [`Pool::set_jobs`] whenever the set of things it wants changes
 //! (e.g. the user scrolled). Pending jobs that are no longer wanted are simply
 //! dropped, so flinging through a million-entry grid only ever decodes what
-//! ends up on screen. Jobs are identified by a `u64` key; a key that is
-//! already being processed is not queued again.
+//! ends up on screen. Jobs are identified by a `u64` key; a key that is being
+//! processed, or whose result was not received yet, is not queued again.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -16,6 +16,7 @@ pub type Job<R> = Box<dyn FnOnce() -> R + Send>;
 
 struct Inner<R> {
     jobs: VecDeque<(u64, Job<R>)>,
+    /// Started, and the result not received yet.
     inflight: HashSet<u64>,
     shutdown: bool,
 }
@@ -27,7 +28,7 @@ struct Shared<R> {
 
 pub struct Pool<R: Send + 'static> {
     shared: Arc<Shared<R>>,
-    pub rx: Receiver<(u64, R)>,
+    rx: Receiver<(u64, R)>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -74,7 +75,7 @@ impl<R: Send + 'static> Pool<R> {
     }
 
     /// Replace the pending queue. Jobs are run in the given order; keys that
-    /// are currently in flight are skipped.
+    /// are in flight are skipped.
     pub fn set_jobs(&self, jobs: impl IntoIterator<Item = (u64, Job<R>)>) {
         let mut q = self.shared.q.lock();
         q.jobs.clear();
@@ -90,9 +91,22 @@ impl<R: Send + 'static> Pool<R> {
         }
     }
 
+    /// The next result, if one is ready.
+    pub fn try_recv(&self) -> Option<(u64, R)> {
+        let (key, r) = self.rx.try_recv().ok()?;
+        self.shared.q.lock().inflight.remove(&key);
+        Some((key, r))
+    }
+
+    /// Results that were not received yet.
+    pub fn ready(&self) -> usize {
+        self.rx.len()
+    }
+
+    /// Jobs that are queued or running.
     pub fn pending(&self) -> usize {
         let q = self.shared.q.lock();
-        q.jobs.len() + q.inflight.len()
+        (q.jobs.len() + q.inflight.len()).saturating_sub(self.rx.len())
     }
 }
 
@@ -111,11 +125,7 @@ fn worker<R>(shared: &Shared<R>, tx: &Sender<(u64, R)>, notify: &(dyn Fn() + Sen
                 shared.cv.wait(&mut q);
             }
         };
-        let r = job();
-        // Send before clearing in-flight so the UI never sees a gap where the
-        // key is neither in flight nor delivered.
-        let _ = tx.send((key, r));
-        shared.q.lock().inflight.remove(&key);
+        let _ = tx.send((key, job()));
         notify();
     }
 }
@@ -152,4 +162,33 @@ fn lower_priority(_nice: i32) {
     }
     // SAFETY: applies to the calling thread only.
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn results_not_received_yet_are_not_made_again() {
+        let pool = Pool::new("test", 1, 0, || {});
+        let job = |k: u64| (k, Box::new(move || k) as Job<u64>);
+        let finish = || {
+            let t = Instant::now();
+            while pool.pending() > 0 {
+                assert!(t.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        pool.set_jobs([job(1), job(2)]);
+        finish();
+        pool.set_jobs([job(1), job(2), job(3)]);
+        finish();
+        assert_eq!(pool.ready(), 3);
+        assert_eq!(pool.try_recv(), Some((1, 1)));
+        // Received, so it can be requested again.
+        pool.set_jobs([job(1), job(2)]);
+        finish();
+        assert_eq!(pool.ready(), 3);
+    }
 }
