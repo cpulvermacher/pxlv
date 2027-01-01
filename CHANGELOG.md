@@ -7,7 +7,7 @@
 - Faster jumps between large images (PNG, GIF, ...): loading of images no longer needed is stopped
 - A crash in an image decoder no longer stops the loading of other images
 - Limit memory for thumbnails; the largest thumbnail size is now 256 (was 384)
-- Fullscreen: scrolling no longer brings back the hidden mouse pointer
+- Fullscreen: the hidden mouse pointer only comes back when it moves
 
 ## [0.19.5]
 - Fix a failed copy or move deleting a file of the same name in the destination
