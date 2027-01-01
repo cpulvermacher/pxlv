@@ -1010,6 +1010,12 @@ fn fullscreen_hides_still_pointer() {
     h.hover_at(egui::pos2(801.0, 400.0));
     h.step();
     assert!(!hidden(&h));
+    // Back from outside the window, without moving any further.
+    h.event(egui::Event::PointerGone);
+    still(&mut h);
+    h.hover_at(egui::pos2(500.0, 300.0));
+    h.step();
+    assert!(!hidden(&h));
     still(&mut h);
     assert!(hidden(&h));
 

@@ -182,7 +182,8 @@ pub struct App {
     opened: Stamps,
     changed: Option<Receiver<Stamps>>,
     had_focus: bool,
-    /// When the mouse pointer last moved.
+    /// Mouse pointer (`None` outside the window), and when it last moved.
+    pointer_pos: Option<egui::Pos2>,
     pointer_moved: f64,
     recent_targets: Vec<PathBuf>,
     /// Recently opened directories, most recent first (path bar dropdown).
@@ -379,6 +380,7 @@ impl App {
             opened: Stamps::new(),
             changed: None,
             had_focus: true,
+            pointer_pos: None,
             pointer_moved: 0.0,
             // Drop move targets that no longer exist (a few stats, once).
             recent_targets: settings
@@ -2126,8 +2128,9 @@ impl App {
     fn hide_pointer(&mut self, ctx: &egui::Context) {
         const AFTER: f64 = 1.0;
         // egui's own time also counts events without a change of position.
-        let (time, delta) = ctx.input(|i| (i.time, i.pointer.delta()));
-        if delta != egui::Vec2::ZERO {
+        let (time, pos) = ctx.input(|i| (i.time, i.pointer.latest_pos()));
+        if pos != self.pointer_pos {
+            self.pointer_pos = pos;
             self.pointer_moved = time;
         }
         if !self.fullscreen || !matches!(self.dialog, Dialog::None) || Popup::is_any_open(ctx) {
