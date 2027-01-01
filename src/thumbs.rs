@@ -97,8 +97,8 @@ fn md5_hex(s: &str) -> String {
     out
 }
 
-/// Read `Thumb::MTime` and `Thumb::Size` from a thumbnail PNG.
-fn png_mtime_size(data: &[u8]) -> Option<(i64, u64)> {
+/// Read `Thumb::MTime` and `Thumb::Size` (optional) from a thumbnail PNG.
+fn png_mtime_size(data: &[u8]) -> Option<(i64, Option<u64>)> {
     let reader = png::Decoder::new(std::io::Cursor::new(data))
         .read_info()
         .ok()?;
@@ -117,9 +117,7 @@ fn png_mtime_size(data: &[u8]) -> Option<(i64, u64)> {
     };
     Some((
         get("Thumb::MTime")?.trim().parse().ok()?,
-        get("Thumb::Size")
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0),
+        get("Thumb::Size").and_then(|s| s.trim().parse().ok()),
     ))
 }
 
@@ -185,6 +183,15 @@ impl ThumbCache {
         d.base.join(flavor.dir_name()).join(format!("{hash}.png"))
     }
 
+    /// Whether the thumbnail or failure marker `png` was made from the file
+    /// as it is now.
+    fn is_current(png: &[u8], meta: Option<&fs::Metadata>) -> bool {
+        let made = png_mtime_size(png);
+        made.zip(meta).is_some_and(|((mtime, size), m)| {
+            mtime == m.mtime() && size.is_none_or(|s| s == m.size())
+        })
+    }
+
     /// Remove all cached thumbnails (and failure markers) for a deleted file.
     pub fn remove(&self, path: &Path) {
         let Some(d) = &self.dirs else { return };
@@ -201,6 +208,7 @@ impl ThumbCache {
     pub fn relocate(&self, old: &Path, new: &Path) {
         let Some(d) = &self.dirs else { return };
         let old_hash = md5_hex(&file_uri(old));
+        self.remove(new); // left over from an earlier file of that name
         let new_uri = file_uri(new);
         let new_hash = md5_hex(&new_uri);
         for f in Flavor::ALL {
@@ -217,7 +225,7 @@ impl ThumbCache {
                     &Self::thumb_path(d, f, &new_hash),
                     &new_uri,
                     mtime,
-                    size,
+                    size.unwrap_or(0),
                     &img,
                     true,
                 );
@@ -226,8 +234,9 @@ impl ThumbCache {
         let _ = fs::remove_file(d.fail_dir.join(format!("{old_hash}.png")));
     }
 
-    /// Load from cache or generate (and store) a thumbnail for `path`.
-    pub fn get(&self, path: &Path, flavor: Flavor) -> ThumbOutcome {
+    /// Load from cache or generate (and store) a thumbnail for `path`. With
+    /// `check`, cached ones are made again if the file changed.
+    pub fn get(&self, path: &Path, flavor: Flavor, check: bool) -> ThumbOutcome {
         let abs;
         let path = if path.is_absolute() {
             path
@@ -239,7 +248,7 @@ impl ThumbCache {
         let d = match &self.dirs {
             Some(d) if !path.starts_with(&d.base) => d,
             _ => {
-                return match decode::read_file(path)
+                return match decode::read_file(path, &decode::NEVER)
                     .and_then(|data| decode::decode_thumbnail(&data, flavor.size()))
                 {
                     Ok(t) => ThumbOutcome::Ok(t),
@@ -255,21 +264,28 @@ impl ThumbCache {
             .into_iter()
             .filter(|f| f.size() >= flavor.size())
         {
-            if let Ok(data) = fs::read(Self::thumb_path(d, f, &hash))
-                && let Ok(t) = decode::decode_thumbnail(&data, flavor.size())
-            {
+            let Ok(data) = fs::read(Self::thumb_path(d, f, &hash)) else {
+                continue;
+            };
+            if check && fs::metadata(path).is_ok_and(|m| !Self::is_current(&data, Some(&m))) {
+                self.remove(path);
+                break;
+            }
+            if let Ok(t) = decode::decode_thumbnail(&data, flavor.size()) {
                 return ThumbOutcome::Ok(t);
             }
         }
-        // 2. Known failure?
+        // 2. Known failure? The file may have been incomplete then.
+        let meta = fs::metadata(path).ok();
         let fail_path = d.fail_dir.join(format!("{hash}.png"));
-        if fail_path.exists() {
+        if fs::read(&fail_path).is_ok_and(|png| Self::is_current(&png, meta.as_ref())) {
             return ThumbOutcome::Failed;
         }
         // 3. Generate.
-        let meta = fs::metadata(path).ok();
-        let result =
-            decode::read_file(path).and_then(|d| decode::decode_thumbnail(&d, flavor.size()));
+        let Ok(data) = decode::read_file(path, &decode::NEVER) else {
+            return ThumbOutcome::Failed; // may work the next time
+        };
+        let result = decode::decode_thumbnail(&data, flavor.size());
         let (mtime, size) = meta.map(|m| (m.mtime(), m.size())).unwrap_or((0, 0));
         match result {
             Ok(t) => {
@@ -404,12 +420,12 @@ mod tests {
 
         // Without a cache directory: generated, nothing written anywhere.
         let none = ThumbCache::disabled();
-        let ThumbOutcome::Ok(t) = none.get(&img_path, Flavor::Normal) else {
+        let ThumbOutcome::Ok(t) = none.get(&img_path, Flavor::Normal, false) else {
             panic!()
         };
         assert_eq!((t.width, t.height), (128, 64));
         assert!(matches!(
-            none.get(&bad_path, Flavor::Normal),
+            none.get(&bad_path, Flavor::Normal, false),
             ThumbOutcome::Failed
         ));
         none.relocate(&img_path, &base.join("x.png"));
@@ -418,7 +434,7 @@ mod tests {
 
         let cache = ThumbCache::with_base(base.join("cache"));
         let dirs = cache.dirs.clone().unwrap();
-        let ThumbOutcome::Ok(t) = cache.get(&img_path, Flavor::Normal) else {
+        let ThumbOutcome::Ok(t) = cache.get(&img_path, Flavor::Normal, false) else {
             panic!()
         };
         assert_eq!((t.width, t.height), (128, 64));
@@ -441,7 +457,7 @@ mod tests {
         // Second call hits the cache (delete the source to prove it).
         fs::remove_file(&img_path).unwrap();
         assert!(matches!(
-            cache.get(&img_path, Flavor::Normal),
+            cache.get(&img_path, Flavor::Normal, false),
             ThumbOutcome::Ok(_)
         ));
 
@@ -464,12 +480,12 @@ mod tests {
             .text
             .clone();
         assert_eq!(uri, file_uri(&moved));
-        assert!(png_mtime_size(&data).unwrap().1 > 0);
+        assert!(png_mtime_size(&data).unwrap().1.is_some_and(|s| s > 0));
         cache.remove(&moved);
         assert!(!moved_thumb.exists());
 
         assert!(matches!(
-            cache.get(&bad_path, Flavor::Normal),
+            cache.get(&bad_path, Flavor::Normal, false),
             ThumbOutcome::Failed
         ));
         assert!(dirs.fail_dir.read_dir().unwrap().count() == 1);
@@ -490,17 +506,43 @@ mod tests {
         let bad_path = base.join("normal/bad.png");
         fs::write(&bad_path, b"not a png").unwrap();
 
-        let ThumbOutcome::Ok(t) = cache.get(&img_path, Flavor::Normal) else {
+        let ThumbOutcome::Ok(t) = cache.get(&img_path, Flavor::Normal, false) else {
             panic!()
         };
         assert_eq!((t.width, t.height), (128, 64));
         assert!(matches!(
-            cache.get(&bad_path, Flavor::Normal),
+            cache.get(&bad_path, Flavor::Normal, false),
             ThumbOutcome::Failed
         ));
         // Neither a thumbnail nor a failure marker was written.
         assert_eq!(fs::read_dir(base.join("normal")).unwrap().count(), 2);
         assert!(!dirs.fail_dir.exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incomplete_file_is_tried_again() {
+        let base = std::env::temp_dir().join(format!("pxlv-thumb-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("pic.png");
+        image::RgbaImage::new(30, 20).save(&path).unwrap();
+        let data = fs::read(&path).unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        // The modification time alone may not tell.
+        let write = |data: &[u8]| {
+            fs::write(&path, data).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        for incomplete in [0, 20] {
+            let cache = ThumbCache::with_base(base.join(format!("cache-{incomplete}")));
+            let get = || cache.get(&path, Flavor::Normal, false);
+            write(&data[..incomplete]);
+            assert!(matches!(get(), ThumbOutcome::Failed));
+            write(&data);
+            assert!(matches!(get(), ThumbOutcome::Ok(_)));
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 }

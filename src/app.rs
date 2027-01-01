@@ -417,6 +417,7 @@ impl App {
         self.listing = Arc::new(Listing::empty(self.dir.clone()));
         self.count_sizes();
         self.marks.clear();
+        self.thumbs.trust_cache();
         self.selected = 0;
         self.grid.top_row = 0.0;
         self.want_select = select;
@@ -576,6 +577,12 @@ impl App {
 
     /// Remove processed files from the listing (no rescan needed), and report.
     fn apply_op(&mut self, job: OpJob, res: OpResult) {
+        // What is loaded for the new names is from earlier files.
+        for path in res.new_paths.iter().chain(res.undo.iter().map(|(_, p)| p)) {
+            let key = key_for_path(path);
+            self.thumbs.forget(key);
+            self.full.forget(key);
+        }
         let n = res.done.len();
         let files = |n: usize| {
             if n == 1 {
@@ -911,6 +918,9 @@ impl App {
                 *d = p;
             }
         }
+        self.thumbs.forget_all();
+        self.full.forget_all();
+        self.tree.forget_thumbs();
         if let Some(parent) = from.parent() {
             self.tree.refresh(parent);
         }
@@ -1752,6 +1762,8 @@ impl App {
                 self.focus_path = true;
             }
             Cmd::Rescan => {
+                self.thumbs.refresh();
+                self.full.refresh();
                 self.rescan();
                 self.tree.reload();
             }

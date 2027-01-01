@@ -7,6 +7,7 @@
 //! processed, or whose result was not received yet, is not queued again.
 
 use std::collections::{HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -125,7 +126,14 @@ fn worker<R>(shared: &Shared<R>, tx: &Sender<(u64, R)>, notify: &(dyn Fn() + Sen
                 shared.cv.wait(&mut q);
             }
         };
-        let _ = tx.send((key, job()));
+        match catch_unwind(AssertUnwindSafe(job)) {
+            Ok(r) => {
+                let _ = tx.send((key, r));
+            }
+            Err(_) => {
+                shared.q.lock().inflight.remove(&key);
+            }
+        }
         notify();
     }
 }
@@ -190,5 +198,20 @@ mod tests {
         pool.set_jobs([job(1), job(2)]);
         finish();
         assert_eq!(pool.ready(), 3);
+    }
+
+    #[test]
+    fn workers_survive_a_panic() {
+        let pool = Pool::new("test", 1, 0, || {});
+        pool.set_jobs([
+            (1, Box::new(|| -> u64 { panic!("test") }) as Job<u64>),
+            (2, Box::new(|| 2)),
+        ]);
+        let t = Instant::now();
+        while pool.pending() > 0 {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.try_recv(), Some((2, 2)));
     }
 }

@@ -88,7 +88,7 @@ fn main() -> eframe::Result {
                 .into_par_iter()
                 .filter(|&i| {
                     matches!(
-                        cache.get(&l.path(i), thumbs::Flavor::Normal),
+                        cache.get(&l.path(i), thumbs::Flavor::Normal, false),
                         thumbs::ThumbOutcome::Ok(_)
                     )
                 })

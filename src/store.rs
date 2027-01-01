@@ -10,6 +10,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
@@ -56,17 +57,28 @@ struct ThumbMsg {
     img: Option<ColorImage>,
 }
 
-/// How often each image was forgotten because its file changed. Results of
-/// jobs from before that are dropped.
+/// Changes when an image is to be loaded again because its file changed.
+/// Results of jobs from before that are dropped.
 #[derive(Default)]
-struct Generations(HashMap<u64, u64>);
+struct Generations {
+    counter: u64,
+    /// For images that are not in `changed`.
+    all: u64,
+    changed: HashMap<u64, u64>,
+}
 
 impl Generations {
     fn get(&self, key: u64) -> u64 {
-        self.0.get(&key).copied().unwrap_or(0)
+        self.changed.get(&key).copied().unwrap_or(self.all)
     }
     fn next(&mut self, key: u64) {
-        *self.0.entry(key).or_default() += 1;
+        self.counter += 1;
+        self.changed.insert(key, self.counter);
+    }
+    fn next_all(&mut self) {
+        self.counter += 1;
+        self.all = self.counter;
+        self.changed.clear();
     }
 }
 
@@ -75,6 +87,10 @@ pub struct ThumbStore {
     cache: Arc<ThumbCache>,
     tex: LruCache<u64, Thumb>,
     failed: HashSet<u64>,
+    /// Shown until they are loaded again.
+    outdated: HashSet<u64>,
+    /// Make cached thumbnails again if the file changed.
+    check: bool,
     generations: Generations,
     pub flavor: Flavor,
     sig: Option<(u64, usize, usize, Flavor)>,
@@ -92,6 +108,8 @@ impl ThumbStore {
             cache: Arc::new(cache),
             tex: LruCache::new(NonZeroUsize::new(3000).unwrap()),
             failed: HashSet::new(),
+            outdated: HashSet::new(),
+            check: false,
             generations: Generations::default(),
             flavor: Flavor::Normal,
             sig: None,
@@ -107,6 +125,7 @@ impl ThumbStore {
             self.flavor = f;
             self.tex.clear();
             self.failed.clear();
+            self.outdated.clear();
             self.sig = None;
         }
     }
@@ -124,6 +143,7 @@ impl ThumbStore {
             if flavor != self.flavor || generation != self.generations.get(key) {
                 continue;
             }
+            self.outdated.remove(&key);
             match img {
                 Some(img) => {
                     let size = img.resolution();
@@ -131,6 +151,7 @@ impl ThumbStore {
                     self.tex.put(key, Thumb { tex, size });
                 }
                 None => {
+                    self.tex.pop(&key);
                     self.failed.insert(key);
                 }
             }
@@ -151,8 +172,29 @@ impl ThumbStore {
     pub fn forget(&mut self, key: u64) {
         self.tex.pop(&key);
         self.failed.remove(&key);
+        self.outdated.remove(&key);
         self.generations.next(key);
         self.sig = None;
+    }
+    /// Load all again when next needed (any file may have changed).
+    pub fn refresh(&mut self) {
+        self.outdated = self.tex.iter().map(|(&k, _)| k).collect();
+        self.failed.clear();
+        self.check = true;
+        self.generations.next_all();
+        self.sig = None;
+    }
+    /// Like `forget`, for all images.
+    pub fn forget_all(&mut self) {
+        self.tex.clear();
+        self.failed.clear();
+        self.outdated.clear();
+        self.generations.next_all();
+        self.sig = None;
+    }
+    /// Trust cached thumbnails again, after `refresh`.
+    pub fn trust_cache(&mut self) {
+        self.check = false;
     }
     pub fn is_failed(&self, key: u64) -> bool {
         self.failed.contains(&key)
@@ -177,13 +219,15 @@ impl ThumbStore {
         let mut jobs: Vec<(u64, Job<ThumbMsg>)> = Vec::with_capacity(order.len());
         for &i in order {
             let key = key_for(listing, i);
-            if self.tex.contains(&key) || self.failed.contains(&key) {
+            let loaded = self.tex.contains(&key) && !self.outdated.contains(&key);
+            if loaded || self.failed.contains(&key) {
                 // Touch so prefetched items aren't evicted before visible ones.
                 self.tex.promote(&key);
                 continue;
             }
             let path: PathBuf = listing.path(i);
             let cache = self.cache.clone();
+            let check = self.check;
             let generation = self.generations.get(key);
             // Another job than one still running for the old file or size.
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -195,7 +239,7 @@ impl ThumbStore {
                     key,
                     generation,
                     flavor,
-                    img: match cache.get(&path, flavor) {
+                    img: match cache.get(&path, flavor, check) {
                         ThumbOutcome::Ok(img) => Some(to_color_image(img)),
                         ThumbOutcome::Failed => None,
                     },
@@ -286,7 +330,8 @@ struct Decoded {
 struct FullMsg {
     key: u64,
     generation: u64,
-    result: Result<Decoded, String>,
+    /// `None` if cancelled.
+    result: Option<Result<Decoded, String>>,
 }
 
 /// What the viewer needs from the `FullStore`.
@@ -313,12 +358,16 @@ pub struct FullStore {
     last: Option<(u64, FullRequest)>,
     /// Keys of the last request.
     wanted: Vec<u64>,
+    /// Per wanted image: stops its jobs once it is no longer wanted.
+    cancel: HashMap<u64, Arc<AtomicBool>>,
+    /// Wanted images to load again, shown until then.
+    outdated: HashSet<u64>,
 }
 
 /// Long side of the smallest pyramid level.
 const MIN_LEVEL: u32 = 1024;
 
-fn build_pyramid(img: decode::Rgba) -> Vec<ColorImage> {
+fn build_pyramid(img: decode::Rgba, cancel: &AtomicBool) -> Vec<ColorImage> {
     let mut levels = Vec::new();
     let (mut w, mut h) = (img.width, img.height);
     let mut cur = image::RgbaImage::from_raw(w, h, img.pixels).unwrap();
@@ -327,7 +376,7 @@ fn build_pyramid(img: decode::Rgba) -> Vec<ColorImage> {
             [w as usize, h as usize],
             cur.as_raw(),
         ));
-        if w.max(h) <= MIN_LEVEL {
+        if w.max(h) <= MIN_LEVEL || cancel.load(Ordering::Relaxed) {
             break;
         }
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
@@ -340,15 +389,15 @@ fn build_pyramid(img: decode::Rgba) -> Vec<ColorImage> {
     levels
 }
 
-fn load(path: &Path, max_tex: u32, target: Target) -> Result<Decoded, String> {
-    let data = decode::read_file(path)?;
+fn load(path: &Path, max_tex: u32, target: Target, cancel: &AtomicBool) -> Result<Decoded, String> {
+    let data = decode::read_file(path, cancel)?;
     let target = match target {
         // Zoomed out: many may be visible, and all their frames are kept.
         Target::Scale(z) if z < 1.0 => target,
         _ if decode::is_gif(&data) => Target::Full,
         _ => target,
     };
-    let d = decode::decode_view(&data, max_tex, target)?;
+    let d = decode::decode_view(&data, max_tex, target, cancel)?;
     let small = d.image.width.max(d.image.height) <= MIN_LEVEL;
     let complete = target == Target::Full || (d.full_res && small);
     Ok(Decoded {
@@ -361,7 +410,7 @@ fn load(path: &Path, max_tex: u32, target: Target) -> Result<Decoded, String> {
             .map(|(f, dur)| (to_color_image(f), dur.as_secs_f64()))
             .collect(),
         levels: if complete {
-            build_pyramid(d.image)
+            build_pyramid(d.image, cancel)
         } else {
             vec![to_color_image(d.image)]
         },
@@ -380,6 +429,8 @@ impl FullStore {
             max_tex,
             last: None,
             wanted: vec![],
+            cancel: HashMap::new(),
+            outdated: HashSet::new(),
         }
     }
 
@@ -388,8 +439,11 @@ impl FullStore {
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Some((_, msg)) = self.pool.try_recv() {
             self.last = None;
-            if msg.generation == self.generations.get(msg.key) && self.wanted.contains(&msg.key) {
-                self.insert(ctx, msg.key, msg.result);
+            if let Some(result) = msg.result
+                && msg.generation == self.generations.get(msg.key)
+                && self.wanted.contains(&msg.key)
+            {
+                self.insert(ctx, msg.key, result);
                 self.evict();
                 break;
             }
@@ -400,8 +454,9 @@ impl FullStore {
     }
 
     fn insert(&mut self, ctx: &egui::Context, key: u64, result: Result<Decoded, String>) {
+        let outdated = self.outdated.remove(&key);
         let old = match self.entries.peek(&key) {
-            Some(FullEntry::Ready(f)) => Some(f),
+            Some(FullEntry::Ready(f)) if !outdated => Some(f),
             _ => None,
         };
         let entry = match result {
@@ -476,11 +531,46 @@ impl FullStore {
 
     /// Load it again when it is next needed (the file changed).
     pub fn forget(&mut self, key: u64) {
+        self.drop_entry(key);
+        self.outdated.remove(&key);
+        self.generations.next(key);
+        self.last = None;
+    }
+
+    /// Load all again when next needed (any file may have changed). Wanted
+    /// images stay until then.
+    pub fn refresh(&mut self) {
+        let keys: Vec<u64> = self.entries.iter().map(|(&k, _)| k).collect();
+        for key in keys {
+            if self.wanted.contains(&key) {
+                self.outdated.insert(key);
+            } else {
+                self.drop_entry(key);
+            }
+        }
+        self.generations.next_all();
+        self.last = None;
+    }
+
+    /// Like `forget`, for all images.
+    pub fn forget_all(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.outdated.clear();
+        self.generations.next_all();
+        self.last = None;
+    }
+
+    fn drop_entry(&mut self, key: u64) {
         if let Some(FullEntry::Ready(f)) = self.entries.pop(&key) {
             self.bytes -= f.bytes;
         }
-        self.generations.next(key);
-        self.last = None;
+    }
+
+    /// Cancellation flag of a wanted image.
+    #[cfg(test)]
+    pub fn cancel_flag(&self, key: u64) -> Option<Arc<AtomicBool>> {
+        self.cancel.get(&key).cloned()
     }
 
     #[cfg(test)]
@@ -515,11 +605,16 @@ impl FullStore {
         for k in keys.iter().rev() {
             self.entries.promote(k);
         }
+        self.cancel_unless(|k| keys.contains(&k));
         let mut jobs = Vec::with_capacity(keys.len());
         let mut complete_later = None;
         for (n, (&i, &key)) in req.order.iter().zip(&keys).enumerate() {
             let current = n == 0;
-            match self.entries.peek(&key) {
+            match self
+                .entries
+                .peek(&key)
+                .filter(|_| !self.outdated.contains(&key))
+            {
                 None if current || req.steady => jobs.push(self.job(listing, i, key, req.target)),
                 Some(FullEntry::Ready(f)) if !f.suits(req.target) => {
                     if current {
@@ -546,11 +641,29 @@ impl FullStore {
         self.pool.set_jobs([]);
         self.last = None;
         self.wanted.clear();
+        self.cancel_unless(|_| false);
+    }
+
+    /// Stop the jobs of all images but those to `keep`.
+    fn cancel_unless(&mut self, keep: impl Fn(u64) -> bool) {
+        self.cancel.retain(|&k, cancel| {
+            let keep = keep(k);
+            if !keep {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
     }
 
     /// Pool jobs are keyed by image and target: an image can be needed at
     /// another size while it is still being decoded.
-    fn job(&self, listing: &Listing, i: usize, key: u64, target: Target) -> (u64, Job<FullMsg>) {
+    fn job(
+        &mut self,
+        listing: &Listing,
+        i: usize,
+        key: u64,
+        target: Target,
+    ) -> (u64, Job<FullMsg>) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let generation = self.generations.get(key);
         (key, generation).hash(&mut h);
@@ -561,10 +674,14 @@ impl FullStore {
         }
         let path = listing.path(i);
         let max_tex = self.max_tex;
-        let job: Job<FullMsg> = Box::new(move || FullMsg {
-            key,
-            generation,
-            result: load(&path, max_tex, target),
+        let cancel = self.cancel.entry(key).or_default().clone();
+        let job: Job<FullMsg> = Box::new(move || {
+            let result = load(&path, max_tex, target, &cancel);
+            FullMsg {
+                key,
+                generation,
+                result: (!cancel.load(Ordering::Relaxed)).then_some(result),
+            }
         });
         (h.finish(), job)
     }
