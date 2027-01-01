@@ -97,8 +97,8 @@ fn md5_hex(s: &str) -> String {
     out
 }
 
-/// Read `Thumb::MTime` and `Thumb::Size` from a thumbnail PNG.
-fn png_mtime_size(data: &[u8]) -> Option<(i64, u64)> {
+/// Read `Thumb::MTime` and `Thumb::Size` (optional) from a thumbnail PNG.
+fn png_mtime_size(data: &[u8]) -> Option<(i64, Option<u64>)> {
     let reader = png::Decoder::new(std::io::Cursor::new(data))
         .read_info()
         .ok()?;
@@ -117,9 +117,7 @@ fn png_mtime_size(data: &[u8]) -> Option<(i64, u64)> {
     };
     Some((
         get("Thumb::MTime")?.trim().parse().ok()?,
-        get("Thumb::Size")
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0),
+        get("Thumb::Size").and_then(|s| s.trim().parse().ok()),
     ))
 }
 
@@ -190,8 +188,7 @@ impl ThumbCache {
     fn is_current(png: &[u8], meta: Option<&fs::Metadata>) -> bool {
         let made = png_mtime_size(png);
         made.zip(meta).is_some_and(|((mtime, size), m)| {
-            // The size is optional for other applications.
-            mtime == m.mtime() && (size == 0 || size == m.size())
+            mtime == m.mtime() && size.is_none_or(|s| s == m.size())
         })
     }
 
@@ -228,7 +225,7 @@ impl ThumbCache {
                     &Self::thumb_path(d, f, &new_hash),
                     &new_uri,
                     mtime,
-                    size,
+                    size.unwrap_or(0),
                     &img,
                     true,
                 );
@@ -483,7 +480,7 @@ mod tests {
             .text
             .clone();
         assert_eq!(uri, file_uri(&moved));
-        assert!(png_mtime_size(&data).unwrap().1 > 0);
+        assert!(png_mtime_size(&data).unwrap().1.is_some_and(|s| s > 0));
         cache.remove(&moved);
         assert!(!moved_thumb.exists());
 
@@ -531,12 +528,21 @@ mod tests {
         let path = base.join("pic.png");
         image::RgbaImage::new(30, 20).save(&path).unwrap();
         let data = fs::read(&path).unwrap();
-        fs::write(&path, &data[..20]).unwrap();
-        let cache = ThumbCache::with_base(base.join("cache"));
-        let get = || cache.get(&path, Flavor::Normal, false);
-        assert!(matches!(get(), ThumbOutcome::Failed));
-        fs::write(&path, &data).unwrap();
-        assert!(matches!(get(), ThumbOutcome::Ok(_)));
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        // The modification time alone may not tell.
+        let write = |data: &[u8]| {
+            fs::write(&path, data).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        for incomplete in [0, 20] {
+            let cache = ThumbCache::with_base(base.join(format!("cache-{incomplete}")));
+            let get = || cache.get(&path, Flavor::Normal, false);
+            write(&data[..incomplete]);
+            assert!(matches!(get(), ThumbOutcome::Failed));
+            write(&data);
+            assert!(matches!(get(), ThumbOutcome::Ok(_)));
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 }
